@@ -51,6 +51,10 @@ func clip(string text): string {
     return text.length() > 255 ? text.substring(0, 255) : text;
 }
 
+func messageKey(string kind, string id): string {
+    return crypt.sha256(json.stringify([kind, id]));
+}
+
 /** Identities, passkeys and unfinished sign-ins, in the account flows' database. */
 export class Store {
     callable _connection;
@@ -111,38 +115,54 @@ export class Store {
         return json.parse(row["data"] as string) as dict<string, any>;
     }
 
-    /** False when `id` was already seen, for messages that must act only once. */
-    func firstUse(string kind, string id, int expiresAt): bool {
+    /** Whether `remember` was called for this message, for messages that must act only once. */
+    func seen(string kind, string id): bool {
+        return this.sql().queryOne("SELECT id FROM gebweb_auth_pending WHERE id = ? AND expires_at > ?", messageKey(kind, id), this.now()) != null;
+    }
+
+    func remember(string kind, string id, int expiresAt): void {
+        string key = messageKey(kind, id);
         this.sql().exec("DELETE FROM gebweb_auth_pending WHERE expires_at <= ?", this.now());
-        return this.sql().tryExec(
+        this._insert(
+            "gebweb_auth_pending",
+            key,
             "INSERT INTO gebweb_auth_pending (id, kind, data, expires_at) VALUES (?, ?, '{}', ?)",
-            crypt.sha256(json.stringify([kind, id])),
+            key,
             kind,
             expiresAt
         );
     }
 
-    /* ----- identities ----- */
-
-    func userOfIdentity(oidc.Login login): ?string {
-        let row = this.sql().queryOne(
-            "SELECT user_id FROM gebweb_auth_identities WHERE id = ?",
-            identityKey(login.issuer, login.subject)
-        );
-        return row == null ? null : row["user_id"] as string;
+    /* False when the row already exists. Any other failure is an error, not a duplicate. */
+    func _insert(string table, string id, string sql, any ... args): bool {
+        if (this.sql().tryExec(sql, ...args)) {
+            return true;
+        }
+        if (this.sql().queryOne("SELECT id FROM ${table} WHERE id = ?", id) == null) {
+            throw RuntimeError("gebweb-auth: could not write to ${table}");
+        }
+        return false;
     }
 
-    func usersOfSubject(string provider, string subject): list<string> {
-        let rows = this.sql().query("SELECT user_id FROM gebweb_auth_identities WHERE provider = ? AND subject = ?", provider, subject).all();
-        return [row["user_id"] as string for row in rows];
+    /* ----- identities ----- */
+
+    func userOfIdentity(string issuer, string subject): ?string {
+        let row = this.sql().queryOne(
+            "SELECT user_id FROM gebweb_auth_identities WHERE id = ?",
+            identityKey(issuer, subject)
+        );
+        return row == null ? null : row["user_id"] as string;
     }
 
     /** Links a provider account to a user. False when it is already linked to anyone. */
     func addIdentity(string userId, string provider, oidc.Login login, string label): bool {
         int now = this.now();
-        return this.sql().tryExec(
+        string id = identityKey(login.issuer, login.subject);
+        return this._insert(
+            "gebweb_auth_identities",
+            id,
             "INSERT INTO gebweb_auth_identities (id, user_id, provider, issuer, subject, label, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            identityKey(login.issuer, login.subject),
+            id,
             userId,
             provider,
             login.issuer,
@@ -165,23 +185,17 @@ export class Store {
         return this.sql().query("SELECT id, provider, label, created_at, last_used_at FROM gebweb_auth_identities WHERE user_id = ? ORDER BY created_at, id", userId).all();
     }
 
-    func removeIdentity(string userId, string id): bool {
-        let gone = this.sql().exec(
-            "DELETE FROM gebweb_auth_identities WHERE id = ? AND user_id = ?",
-            id,
-            userId
-        );
-        return (gone["rowsAffected"] as int) == 1;
-    }
-
     /* ----- passkeys ----- */
 
     /** Saves a new passkey. False when it is already registered to anyone. */
     func addPasskey(string userId, webauthn.Credential credential, string label): bool {
         int now = this.now();
-        return this.sql().tryExec(
+        string id = passkeyKey(credential.id);
+        return this._insert(
+            "gebweb_auth_passkeys",
+            id,
             "INSERT INTO gebweb_auth_passkeys (id, user_id, label, credential, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?)",
-            passkeyKey(credential.id),
+            id,
             userId,
             clip(label),
             json.stringify(credential.toDict()),
@@ -240,13 +254,43 @@ export class Store {
         );
     }
 
-    func removePasskey(string userId, string id): bool {
-        let gone = this.sql().exec(
-            "DELETE FROM gebweb_auth_passkeys WHERE id = ? AND user_id = ?",
+    /**
+     * Deletes a user's identity or passkey unless `allowed`, called after the
+     * deletion, says too little is left. The row is then put back, so of two
+     * simultaneous removals at least one is refused. Inside request-wide
+     * transactions they cannot see each other, and both can succeed.
+     * Returns "removed", "missing" or "refused".
+     */
+    func removeMethod(string table, string userId, string id, callable allowed): string {
+        let row = this.sql().queryOne(
+            "SELECT * FROM ${table} WHERE id = ? AND user_id = ?",
             id,
             userId
         );
-        return (gone["rowsAffected"] as int) == 1;
+        if (row == null) {
+            return "missing";
+        }
+        let gone = this.sql().exec("DELETE FROM ${table} WHERE id = ? AND user_id = ?", id, userId);
+        if ((gone["rowsAffected"] as int) != 1) {
+            return "missing";
+        }
+        if (allowed() as bool) {
+            return "removed";
+        }
+        list<string> names = row.keys();
+        list<any> values = row.values();
+        this._insert(
+            table,
+            id,
+            "INSERT INTO ${table} (${names.join(", ")}) VALUES (${["?" for name in names].join(", ")})",
+            ...values
+        );
+        return "refused";
+    }
+
+    func forgetUser(string userId): void {
+        this.sql().exec("DELETE FROM gebweb_auth_identities WHERE user_id = ?", userId);
+        this.sql().exec("DELETE FROM gebweb_auth_passkeys WHERE user_id = ?", userId);
     }
 }
 

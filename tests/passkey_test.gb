@@ -46,9 +46,9 @@ class PasskeyTest extends test.Test {
         let options = b.post("/auth/passkeys/options").json();
         h.idp.now += 299;
         h.plugin.recentSeconds = 299;
-        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/passkeys/options")));
+        this.assertEquals("403 confirm_first", this.code(b.post("/auth/passkeys/options")));
         let answer = {"credential": device.Authenticator().create(options as dict<string, any>)};
-        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/passkeys", answer)));
+        this.assertEquals("403 confirm_first", this.code(b.post("/auth/passkeys", answer)));
     }
 
     @test

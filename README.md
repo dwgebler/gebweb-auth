@@ -44,7 +44,8 @@ gebweb.plugin(app, gebweb_auth.AuthPlugin({
         if (profile.email == null || users.findByEmail(profile.email) != null) {
             return null;
         }
-        return users.create(profile.email);
+        # The provider vouched for this address, so create the user as verified.
+        return users.create(profile.email, verified: true);
     },
     "homePath": "/account",
     "accountPath": "/account",
@@ -60,12 +61,19 @@ gebweb.plugin(app, gebweb_auth.AuthPlugin({
 | `homePath` | `/` | Where to go after signing in |
 | `loginPath` | `/auth/login` | Where to go after a failure |
 | `accountPath` | `/` | Where to go after linking or removing a method |
-| `recentSeconds` | `900` | How recent a sign-in must be to change sign-in methods |
+| `recentSeconds` | `900` | How long after confirming who they are a user may change sign-in methods |
 
 **Never return an existing user from `provision` because the email matches.** Whoever created that
 account may not own the address. Refuse, and let the person sign in and link the provider instead.
 
-For users without a password, your `UserProvider` must return `""` from `passwordHashOf`.
+Your `UserProvider` also needs to:
+
+- return `""` from `passwordHashOf` for users without a password;
+- return null from `findById` for disabled users. Passkeys and providers never call `findByEmail`, so a
+  check only there would be bypassed.
+
+When you delete a user, call `plugin.forgetUser(id)`. Otherwise the person cannot sign up again with the
+same provider, and a database that reuses ids could hand their sign-in methods to someone else.
 
 ## Routes
 
@@ -75,6 +83,7 @@ For users without a password, your `UserProvider` must return `""` from `passwor
 | `POST /auth/social/{provider}/link` | Link a provider to the signed-in user |
 | `GET` or `POST /auth/social/{provider}/callback` | Where the provider returns. Register this address with it |
 | `POST /auth/social/{provider}/backchannel-logout` | Lets the provider end a user's sessions |
+| `GET /auth/confirm`, `POST /auth/confirm` | Confirm who you are before a change: `password`, and `code` when two-factor is on |
 | `POST /auth/passkeys/options`, `POST /auth/passkeys` | Add a passkey |
 | `POST /auth/passkeys/login/options`, `POST /auth/passkeys/login` | Sign in with a passkey |
 | `POST /auth/passkeys/{id}/rename` | Rename a passkey |
@@ -83,8 +92,12 @@ For users without a password, your `UserProvider` must return `""` from `passwor
 | `GET /auth/passkeys.js` | The browser script |
 
 Browsers get redirects with [flash messages](https://github.com/dwgebler/gebweb); other clients get
-JSON, with a stable `code` on failures. `sign_in_again` means the last sign-in is too old for the
-change: send the user to sign in again, by any method.
+JSON, with a stable `code` on failures. Two codes need handling when a user changes sign-in methods:
+
+- `confirm_first`: send them to `/auth/confirm`. A password sign-in alone is not enough. Signing in with
+  a passkey or provider counts as confirming.
+- `verify_email`: they must verify their address first. This stops someone registering another person's
+  address and keeping a passkey on the account after its owner recovers it.
 
 ## Pages
 
@@ -113,10 +126,11 @@ adds one for the signed-in user. Without the `nonce`, Gebweb's security policy b
   other passkeys still ask for the code when the user has two-factor on.
 - **Unfinished sign-ins** are kept in the database for a few minutes, tied to the browser by a cookie,
   and work once.
-- **Your own sign-in routes** should call `plugin.completeLogin(request, response, user)`, so the
-  sign-in counts as recent.
-- **Tables:** `gebweb_auth_identities`, `gebweb_auth_passkeys` and `gebweb_auth_pending` are created on
-  first use. Call `gebweb_auth.migrate(connection)` to create them at startup instead.
+- **Your own sign-in routes** can call `plugin.completeLogin(request, response, user)` once they have
+  fully checked who the user is, including two-factor. That counts as confirming.
+- **Password resets** leave passkeys and linked providers in place. Show users their methods afterwards.
+- **Tables:** `gebweb_auth_identities`, `gebweb_auth_passkeys` and `gebweb_auth_pending` are created at
+  startup. `gebweb_auth.migrate(connection)` creates them from a migration script instead.
 
 ## Development
 

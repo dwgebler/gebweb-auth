@@ -126,7 +126,13 @@ export class Browser {
     }
 
     func password(string email = "ada@example.test"): any {
-        return this.post("/auth/login", {"email": email, "password": "correct horse"});
+        let reply = this.post("/auth/login", {"email": email, "password": "correct horse"});
+        this.confirm();
+        return reply;
+    }
+
+    func confirm(dict<string, any> body = {"password": "correct horse"}): any {
+        return this.post("/auth/confirm", body);
     }
 }
 
@@ -149,15 +155,18 @@ export class Harness {
     list<any> profiles = [];
     any client;
 
-    func Harness(dict<string, any> opts = {}, bool csrf = false, any store = null, dict<string, any> provider = {}, dict<string, any> site = {}) {
+    func Harness(dict<string, any> opts = {}, bool csrf = false, any store = null, dict<string, any> provider = {}, dict<string, any> site = {}, bool transactions = false) {
         this.conn = db.connect("sqlite", ":memory:");
         this.conn.exec(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)"
         );
-        this.accounts = Accounts(this.conn);
         this.idp = mock.MockProvider();
         let idp = this.idp;
         this.app = gebweb.app([PageController()]);
+        if (transactions) {
+            gebweb.useTransactions(this.app, this.conn, {"all": true});
+        }
+        this.accounts = Accounts(transactions ? gebweb.database(this.app) : this.conn);
         if (csrf) {
             gebweb.useCsrf(this.app, {"secret": "csrf-secret-for-adapter-tests-0123456789"});
         }
@@ -211,9 +220,10 @@ export class Harness {
         this.client = gebweb.TestClient(this.app);
     }
 
-    func addAccount(string email, string password = "correct horse"): Account {
+    func addAccount(string email, string password = "correct horse", bool verified = true): Account {
         let account = Account();
         account.email = email;
+        account.verified = verified;
         account.passwordHash = password.isEmpty() ? "" : crypt.passwordHash(password, {"algorithm": "bcrypt", "cost": 4});
         return this.accounts.save(account);
     }
@@ -239,6 +249,20 @@ export class Harness {
 
     func social(Browser browser): any {
         return this.arrive(browser, this.depart(browser));
+    }
+
+    /* A provider that answers by posting from its own site: the POST, then the redirect it causes. */
+    func arrivePosted(Browser browser, dict<string, any> params, string extra = ""): any {
+        let headers = {"Content-Type": "application/x-www-form-urlencoded"};
+        let bounce = browser.send(
+            "POST",
+            "/auth/social/example/callback",
+            "state=${params["state"]}&code=${params["code"]}${extra}",
+            headers,
+            true
+        );
+        string next = (bounce.headers["Location"] ?? "") as string;
+        return next.endsWith("/posted") ? browser.get(next) : bounce;
     }
 
     func enrol(Browser browser, device.Authenticator key, string name = "Laptop"): any {

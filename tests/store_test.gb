@@ -35,12 +35,21 @@ class StoreTest extends test.Test {
         );
         this.assertTrue(store.addIdentity("1", "example", login, "Zoë 🔑".repeat(100)));
         this.assertFalse(store.addIdentity("2", "example", login, "x"));
-        this.assertEquals("1", store.userOfIdentity(login));
-        this.assertEquals(["1"], store.usersOfSubject("example", "user-1"));
+        this.assertEquals("1", store.userOfIdentity("https://id.example", "user-1"));
         store.touchIdentity(login);
         string id = store.identities("1")[0]["id"] as string;
-        this.assertFalse(store.removeIdentity("2", id));
-        this.assertTrue(store.removeIdentity("1", id));
+        this.assertEquals(
+            "missing",
+            store.removeMethod("gebweb_auth_identities", "2", id, func(): bool { return true; })
+        );
+        this.assertEquals(
+            "refused",
+            store.removeMethod("gebweb_auth_identities", "1", id, func(): bool { return false; })
+        );
+        this.assertEquals(
+            "removed",
+            store.removeMethod("gebweb_auth_identities", "1", id, func(): bool { return true; })
+        );
 
         /* The longest credential id WebAuthn allows is 1023 bytes. */
         let credential = webauthn.Credential({
@@ -60,15 +69,25 @@ class StoreTest extends test.Test {
         string key = store.passkeys("1")[0]["id"] as string;
         store.renamePasskey("1", key, "Phone");
         this.assertEquals("Phone", store.passkeys("1")[0]["label"]);
-        this.assertFalse(store.removePasskey("2", key));
-        this.assertTrue(store.removePasskey("1", key));
+        this.assertEquals(
+            "refused",
+            store.removeMethod("gebweb_auth_passkeys", "1", key, func(): bool { return false; })
+        );
+        this.assertEquals(
+            "removed",
+            store.removeMethod("gebweb_auth_passkeys", "1", key, func(): bool { return true; })
+        );
+        store.addPasskey("1", credential, "again");
+        store.forgetUser("1");
+        this.assertEquals([], store.passkeys("1"));
 
         string token = store.putPending("social", {"a": 1}, 60);
         this.assertNull(store.takePending("passkey_login", token));
         this.assertEquals({"a": 1}, store.takePending("social", token));
         this.assertNull(store.takePending("social", token));
-        this.assertTrue(store.firstUse("logout", "j1", clock["now"] + 60));
-        this.assertFalse(store.firstUse("logout", "j1", clock["now"] + 60));
+        this.assertFalse(store.seen("logout", "j1"));
+        store.remember("logout", "j1", clock["now"] + 60);
+        this.assertTrue(store.seen("logout", "j1"));
         string late = store.putPending("social", {}, 60);
         clock["now"] = clock["now"] + 60;
         this.assertNull(store.takePending("social", late));

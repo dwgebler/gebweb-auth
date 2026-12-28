@@ -2,6 +2,7 @@ module gebweb_auth;
 import async;
 import async.sync as sync;
 import db;
+import gebauth.errors as errors;
 import gebauth.oidc as oidc;
 import gebauth.providers as providers;
 import gebauth.webauthn as webauthn;
@@ -10,7 +11,6 @@ import gebweb.authentication as authentication;
 import gebweb.forms as forms;
 import gebweb_auth.routes as routes;
 import gebweb_auth.store as storage;
-import http;
 
 const list<string> OPTIONS = [
     "providers",
@@ -23,15 +23,25 @@ const list<string> OPTIONS = [
     "recentSeconds",
 ];
 
-/* The account-flow routes that end in a sign-in or a checked password. */
-const list<string> SIGN_IN_PATHS = ["/auth/login", "/auth/two-factor", "/auth/password/change"];
-
-/* Session key: when the user last proved who they are. A remember-me cookie never sets it. */
+/* Session key: when the user last proved who they are, through this package. */
 const string SIGNED_IN_AT = "gebwebAuthSignedInAt";
 
 /** Creates this package's tables when they are missing. Safe to call at every start. */
 export func migrate(db.Connection conn): void {
     storage.install(conn);
+}
+
+/* How long to leave a provider alone after failing to reach it. */
+const int RETRY_SECONDS = 5;
+
+class ClientState {
+    sync.Mutex lock;
+    any client = null;
+    int retryAt = 0;
+
+    func ClientState() {
+        this.lock = sync.Mutex();
+    }
 }
 
 /** What `provision` receives: see `gebweb_auth.routes`. */
@@ -51,14 +61,12 @@ export type SocialProfile = routes.SocialProfile;
  *   called after a sign-in method is added or removed. Email the user here.
  * - `homePath`, `loginPath`, `accountPath`: where browsers go after signing
  *   in, after a failure, and after linking. Default "/", "/auth/login", "/".
- * - `recentSeconds`: how recent a sign-in must be to change sign-in
- *   methods. Default 900.
+ * - `recentSeconds`: how long after confirming who they are a user may
+ *   change sign-in methods. Default 900.
  */
 export class AuthPlugin extends gebweb.Plugin {
     dict<string, any> _providers;
     dict<string, any> _clients;
-    sync.Mutex _lock;
-    bool _installed;
     ?webauthn.RelyingParty relyingParty;
     ?callable provision;
     ?callable onMethodChange;
@@ -87,8 +95,9 @@ export class AuthPlugin extends gebweb.Plugin {
             this._providers[name] = value;
         }
         this._clients = {};
-        this._lock = sync.Mutex();
-        this._installed = false;
+        for (name in this._providers.keys()) {
+            this._clients[name] = ClientState();
+        }
         let site = opts["relyingParty"] ?? null;
         if (site != null && !(site instanceof webauthn.RelyingParty)) {
             throw ValueError("AuthPlugin: relyingParty must be a gebauth.webauthn.RelyingParty");
@@ -107,7 +116,7 @@ export class AuthPlugin extends gebweb.Plugin {
         this._app = null;
         let self = this;
         this.store = storage.Store(
-            func(): any { return self._sql(); },
+            func(): any { return self.flows().sql(); },
             func(): int { return self.flows().now(); }
         );
     }
@@ -119,15 +128,22 @@ export class AuthPlugin extends gebweb.Plugin {
         this._app = app;
         let application = app as gebweb.GebwebApp;
         let self = this;
-        gebweb.after(application, func(gebweb.Request request, http.Response response): any {
-            return self._noteSignIn(request, response);
-        });
         /* For sign-in pages: the names to offer buttons for. */
         gebweb.registerViewContext(
             application,
             "authProviders",
             func(any request): any { return self.providerNames(); }
         );
+        /*
+         * Controllers are built at startup, so the tables are created there. The
+         * "app.start" event would be the natural place, but gebweb.TestClient
+         * does not emit it, and an app's own tests would find no tables.
+         */
+        gebweb.register(application, routes.MethodsController, func(): any {
+            self.createTables();
+            return routes.MethodsController(self);
+        });
+        gebweb.addControllers(application, [routes.MethodsController]);
         gebweb.addControllers(application, routes.controllers(this));
     }
 
@@ -139,47 +155,70 @@ export class AuthPlugin extends gebweb.Plugin {
         return gebweb.authFlows(this.app());
     }
 
-    /* Tables are created on first use, unless `migrate` already did it. */
-    func _sql(): any {
-        let flows = this.flows();
-        this._lock.lock();
-        defer this._lock.unlock();
-        if (!this._installed) {
-            storage.install(flows.connection());
-            this._installed = true;
-        }
-        return flows.sql();
+    /** Called at startup, before any request can hold the database in a transaction. */
+    func createTables(): void {
+        storage.install(this.flows().connection());
     }
 
     func providerNames(): list<string> {
         return this._providers.keys();
     }
 
-    /** The client for a provider, or null when there is none by that name. */
+    /**
+     * The client for a provider, or null when there is none by that name.
+     * Each provider has its own lock, so a slow one delays only itself, and
+     * a failure is remembered briefly, so requests do not queue up behind it.
+     */
     func client(string name): ?any {
         if (!this._providers.contains(name)) {
             return null;
         }
-        this._lock.lock();
-        defer this._lock.unlock();
-        if (!this._clients.contains(name)) {
-            let value = this._providers[name];
-            let made = value instanceof callable ? async.call(value as callable) : value;
-            if (!isClient(made)) {
-                throw RuntimeError("AuthPlugin: provider ${name} did not return a gebauth client");
-            }
-            this._clients[name] = made;
+        let state = this._clients[name] as ClientState;
+        state.lock.lock();
+        defer state.lock.unlock();
+        if (state.client != null) {
+            return state.client;
         }
-        return this._clients[name];
+        int now = this.flows().now();
+        if (now < state.retryAt) {
+            throw errors.AuthError("provider_unavailable", "the provider could not be reached a moment ago");
+        }
+        let value = this._providers[name];
+        try {
+            state.client = value instanceof callable ? async.call(value as callable) : value;
+        } catch (Error e) {
+            state.retryAt = now + RETRY_SECONDS;
+            throw e;
+        }
+        if (!isClient(state.client)) {
+            state.client = null;
+            throw RuntimeError("AuthPlugin: provider ${name} did not return a gebauth client");
+        }
+        return state.client;
     }
 
-    /** The signed-in user of this request, by session or remember-me cookie, or null. */
+    /**
+     * The user signed in on this browser, or null. Only a session or a
+     * remember-me cookie counts: an API key or access token must not be able
+     * to change how its owner signs in.
+     */
     func currentUser(gebweb.Request request): ?any {
-        let result = this.flows().authenticate(request);
-        return result.status == "authenticated" ? result.user : null;
+        /* Through the app, which decides once per request: a remember-me token can only be spent once. */
+        if (gebweb.authenticate(this.app(), request).status == "rejected") {
+            return null;
+        }
+        let flows = this.flows();
+        let owner = flows.userFromSession(
+            authentication.loadSession(flows.requireSessionStore(), request.toDict())
+        );
+        if (owner != null) {
+            return owner;
+        }
+        let remembered = request["_authFlowsRemembered"] ?? null;
+        return remembered == null ? null : (remembered as dict<string, any>)["user"];
     }
 
-    /** Whether this user entered a password, passkey or provider sign-in within `recentSeconds`. */
+    /** Whether this user used a passkey, a provider or `/auth/confirm` within `recentSeconds`. */
     func signedInRecently(gebweb.Request request, any user): bool {
         let flows = this.flows();
         let data = authentication.loadSession(flows.requireSessionStore(), request.toDict());
@@ -190,7 +229,23 @@ export class AuthPlugin extends gebweb.Plugin {
 
     /** Signs a user in and records it as recent. Use it in your own sign-in routes. */
     func completeLogin(dict<string, any> request, dict<string, any> response, any user, bool remember = false): dict<string, any> {
-        return this._stamp(request, this.flows().completeLogin(request, response, user, remember));
+        let flows = this.flows();
+        bool keep = remember;
+        if (request.contains("_authFlowsRemembered")) {
+            /*
+             * Gebweb would end this request by starting a session for the user
+             * its remember-me cookie named, replacing the one started here. So
+             * that token is spent, and the same user gets a new one.
+             */
+            let earlier = request["_authFlowsRemembered"] as dict<string, any>;
+            request.remove("_authFlowsRemembered");
+            flows.revokeRememberToken(earlier["token"] as string);
+            keep = keep || flows.users.idOf(earlier["user"]) == flows.users.idOf(user);
+            if (!keep) {
+                request["_authFlowsForget"] = true;
+            }
+        }
+        return this._stamp(request, flows.completeLogin(request, response, user, keep));
     }
 
     func _stamp(dict<string, any> request, dict<string, any> response): dict<string, any> {
@@ -210,19 +265,19 @@ export class AuthPlugin extends gebweb.Plugin {
         );
     }
 
-    /* Password sign-ins happen in Gebweb's own routes, which answer 200 or 303 only on success. */
-    func _noteSignIn(gebweb.Request request, http.Response response): any {
-        if (!request.isMethod("POST") || !SIGN_IN_PATHS.contains(request.path())) {
-            return response;
-        }
-        let raw = response.toDict();
-        return [200, 303].contains(raw["status"]) ? this._stamp(request.toDict(), raw) : response;
-    }
-
-    /** How many ways the user has to sign in, counting a password as one. */
+    /** The user's working ways to sign in, counting a password as one. Providers no longer configured do not count. */
     func methodCount(any user): int {
         string id = this.flows().users.idOf(user);
-        return (this.hasPassword(user) ? 1 : 0) + this.store.identities(id).length() + this.store.passkeys(id).length();
+        int count = this.hasPassword(user) ? 1 : 0;
+        for (row in this.store.identities(id)) {
+            count += this._providers.contains(row["provider"] as string) ? 1 : 0;
+        }
+        return this.relyingParty == null ? count : count + this.store.passkeys(id).length();
+    }
+
+    /** Deletes a user's passkeys and provider links. Call it when you delete the user. */
+    func forgetUser(string userId): void {
+        this.store.forgetUser(userId);
     }
 
     func hasPassword(any user): bool {

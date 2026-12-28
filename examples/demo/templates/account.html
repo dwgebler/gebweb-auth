@@ -23,7 +23,8 @@
       await addPasskey("My passkey");
       await list();
     } catch (error) {
-      document.getElementById("error").textContent = error.message;
+      if (error.code === "confirm_first") location.assign("/auth/confirm");
+      else document.getElementById("error").textContent = error.message;
     }
   };
   await list();

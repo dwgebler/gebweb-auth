@@ -1,4 +1,6 @@
 module gebweb_auth.script;
+import encoding;
+import json;
 import gebauth.webauthn.browser as browser;
 
 /* `register` and `signIn` come from gebauth; these two add the calls to this package's routes. */
@@ -58,5 +60,10 @@ export async function signInWithPasskey({ autofill = false, returnTo = "" } = {}
   return post("/auth/passkeys/login", { credential, returnTo });
 }
 ''';
+
+/* A passkey button for the built-in confirmation page. `target` is a checked local path. */
+export func confirmButton(string nonce, string target): string {
+    return "<p><button id=\"passkey\">Use a passkey</button></p><p role=\"alert\" id=\"error\"></p><script type=\"module\" nonce=\"${encoding.htmlEscape(nonce)}\">import { signInWithPasskey } from \"/auth/passkeys.js\"; document.getElementById(\"passkey\").onclick = async () => { try { location.assign((await signInWithPasskey({ returnTo: ${json.stringify(target).replace("<", "\\u003c")} })).redirect); } catch (error) { if (error.name !== \"NotAllowedError\") document.getElementById(\"error\").textContent = error.message; } };</script>";
+}
 
 export const string SCRIPT = browser.SCRIPT + ROUTES;

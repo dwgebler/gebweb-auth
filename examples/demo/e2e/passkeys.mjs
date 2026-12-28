@@ -25,6 +25,14 @@ try {
   await page.fill("[name=password]", "correct horse");
   await page.click("form button");
   await page.waitForURL(`${site}/account`);
+
+  // The first change asks for the password again.
+  await page.click("#add");
+  await page.waitForURL(`${site}/auth/confirm`);
+  await page.fill("[name=password]", "correct horse");
+  await page.click("form button");
+  await page.waitForURL(`${site}/account`);
+  console.log("confirmed with the password");
   await page.click("#add");
   await page.waitForSelector("#passkeys li");
   const { credentials } = await cdp.send("WebAuthn.getCredentials", { authenticatorId });
@@ -52,6 +60,12 @@ try {
   await manual.page.click("#passkey");
   await manual.page.waitForURL(`${site}/account`);
   console.log("signed in with the button");
+
+  // The confirmation page takes a passkey as well.
+  await manual.page.goto(`${site}/auth/confirm`);
+  await manual.page.click("#passkey");
+  await manual.page.waitForURL(`${site}/account`);
+  console.log("confirmed with a passkey");
 
   // A login page left open renews its autofill request before it expires.
   const idle = await session({ automaticPresenceSimulation: false }, credentials[0]);
