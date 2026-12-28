@@ -2,5 +2,11 @@ name: auth_demo
 version: 0.0.0
 source: src
 dependencies:
+  gebweb:
+    git: https://github.com/dwgebler/gebweb
+    version: 1.19.3
+  geblang-auth:
+    git: https://github.com/dwgebler/geblang-auth
+    version: v1.0.0
   gebweb_auth:
     path: ../..
