@@ -1,0 +1,31 @@
+{% extends "layout.html" %}
+{% block content %}
+<h1>Signed in as <span id="email">{{ email }}</span></h1>
+<ul id="passkeys"></ul>
+<button id="add">Add a passkey</button>
+<p role="alert" id="error"></p>
+{% for name in authProviders %}
+<form method="post" action="/auth/social/{{ name }}/link"><input type="hidden" name="_csrf" value="{{ csrf }}"><button>Link {{ name }}</button></form>
+{% endfor %}
+<form method="post" action="/auth/logout"><input type="hidden" name="_csrf" value="{{ csrf }}"><button id="out">Sign out</button></form>
+<script type="module" nonce="{{ cspNonce }}">
+  import { addPasskey } from "/auth/passkeys.js";
+  const list = async () => {
+    const methods = await (await fetch("/auth/methods", { headers: { Accept: "application/json" } })).json();
+    document.getElementById("passkeys").replaceChildren(...methods.passkeys.map((key) => {
+      const item = document.createElement("li");
+      item.textContent = key.label;
+      return item;
+    }));
+  };
+  document.getElementById("add").onclick = async () => {
+    try {
+      await addPasskey("My passkey");
+      await list();
+    } catch (error) {
+      document.getElementById("error").textContent = error.message;
+    }
+  };
+  await list();
+</script>
+{% endblock %}

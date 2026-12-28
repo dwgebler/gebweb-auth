@@ -1,0 +1,257 @@
+module gebweb_auth;
+import async;
+import async.sync as sync;
+import db;
+import gebauth.oidc as oidc;
+import gebauth.providers as providers;
+import gebauth.webauthn as webauthn;
+import gebweb;
+import gebweb.authentication as authentication;
+import gebweb.forms as forms;
+import gebweb_auth.routes as routes;
+import gebweb_auth.store as storage;
+import http;
+
+const list<string> OPTIONS = [
+    "providers",
+    "relyingParty",
+    "provision",
+    "onMethodChange",
+    "homePath",
+    "loginPath",
+    "accountPath",
+    "recentSeconds",
+];
+
+/* The account-flow routes that end in a sign-in or a checked password. */
+const list<string> SIGN_IN_PATHS = ["/auth/login", "/auth/two-factor", "/auth/password/change"];
+
+/* Session key: when the user last proved who they are. A remember-me cookie never sets it. */
+const string SIGNED_IN_AT = "gebwebAuthSignedInAt";
+
+/** Creates this package's tables when they are missing. Safe to call at every start. */
+export func migrate(db.Connection conn): void {
+    storage.install(conn);
+}
+
+/** What `provision` receives: see `gebweb_auth.routes`. */
+export type SocialProfile = routes.SocialProfile;
+
+/**
+ * Adds social sign-in and passkeys to `gebweb.authFlows`, which must be
+ * configured too. Options:
+ * - `providers`: names to `gebauth.providers` clients, or to functions that
+ *   return one. A function runs on first use, so an unreachable provider
+ *   does not stop the app from starting. Names appear in the routes.
+ * - `relyingParty`: a `gebauth.webauthn.RelyingParty`, to turn on passkeys.
+ * - `provision`: `func(SocialProfile profile): ?any`, called when someone
+ *   signs in with a provider account that is not linked yet. Return a new
+ *   user, or null to refuse. Without it, unlinked accounts are refused.
+ * - `onMethodChange`: `func(any user, string change, string label): void`,
+ *   called after a sign-in method is added or removed. Email the user here.
+ * - `homePath`, `loginPath`, `accountPath`: where browsers go after signing
+ *   in, after a failure, and after linking. Default "/", "/auth/login", "/".
+ * - `recentSeconds`: how recent a sign-in must be to change sign-in
+ *   methods. Default 900.
+ */
+export class AuthPlugin extends gebweb.Plugin {
+    dict<string, any> _providers;
+    dict<string, any> _clients;
+    sync.Mutex _lock;
+    bool _installed;
+    ?webauthn.RelyingParty relyingParty;
+    ?callable provision;
+    ?callable onMethodChange;
+    string homePath;
+    string loginPath;
+    string accountPath;
+    int recentSeconds;
+    storage.Store store;
+    any _app;
+
+    func AuthPlugin(dict<string, any> opts) {
+        parent("gebweb-auth");
+        for (name in opts.keys()) {
+            if (!OPTIONS.contains(name)) {
+                throw ValueError("AuthPlugin: unknown option '${name}' (allowed: ${OPTIONS.join(", ")})");
+            }
+        }
+        this._providers = {};
+        for (name, value in (opts["providers"] ?? {}) as dict<string, any>) {
+            if (!name.matchesRegex("^[a-z0-9][a-z0-9_-]{0,63}$")) {
+                throw ValueError("AuthPlugin: provider names use lowercase letters, digits, - and _");
+            }
+            if (!(value instanceof callable) && !isClient(value)) {
+                throw ValueError("AuthPlugin: provider ${name} must be a gebauth client or a function returning one");
+            }
+            this._providers[name] = value;
+        }
+        this._clients = {};
+        this._lock = sync.Mutex();
+        this._installed = false;
+        let site = opts["relyingParty"] ?? null;
+        if (site != null && !(site instanceof webauthn.RelyingParty)) {
+            throw ValueError("AuthPlugin: relyingParty must be a gebauth.webauthn.RelyingParty");
+        }
+        this.relyingParty = site;
+        this.provision = callableOption(opts, "provision");
+        this.onMethodChange = callableOption(opts, "onMethodChange");
+        this.homePath = pathOption(opts, "homePath", "/");
+        this.loginPath = pathOption(opts, "loginPath", "/auth/login");
+        this.accountPath = pathOption(opts, "accountPath", "/");
+        let recent = opts["recentSeconds"] ?? 900;
+        if (!(recent instanceof int) || (recent as int) < 1) {
+            throw ValueError("AuthPlugin: recentSeconds must be a positive integer");
+        }
+        this.recentSeconds = recent as int;
+        this._app = null;
+        let self = this;
+        this.store = storage.Store(
+            func(): any { return self._sql(); },
+            func(): int { return self.flows().now(); }
+        );
+    }
+
+    func install(any app): void {
+        if (this._app != null) {
+            throw RuntimeError("AuthPlugin: already installed");
+        }
+        this._app = app;
+        let application = app as gebweb.GebwebApp;
+        let self = this;
+        gebweb.after(application, func(gebweb.Request request, http.Response response): any {
+            return self._noteSignIn(request, response);
+        });
+        /* For sign-in pages: the names to offer buttons for. */
+        gebweb.registerViewContext(
+            application,
+            "authProviders",
+            func(any request): any { return self.providerNames(); }
+        );
+        gebweb.addControllers(application, routes.controllers(this));
+    }
+
+    func app(): gebweb.GebwebApp {
+        return this._app as gebweb.GebwebApp;
+    }
+
+    func flows(): gebweb.AuthFlows {
+        return gebweb.authFlows(this.app());
+    }
+
+    /* Tables are created on first use, unless `migrate` already did it. */
+    func _sql(): any {
+        let flows = this.flows();
+        this._lock.lock();
+        defer this._lock.unlock();
+        if (!this._installed) {
+            storage.install(flows.connection());
+            this._installed = true;
+        }
+        return flows.sql();
+    }
+
+    func providerNames(): list<string> {
+        return this._providers.keys();
+    }
+
+    /** The client for a provider, or null when there is none by that name. */
+    func client(string name): ?any {
+        if (!this._providers.contains(name)) {
+            return null;
+        }
+        this._lock.lock();
+        defer this._lock.unlock();
+        if (!this._clients.contains(name)) {
+            let value = this._providers[name];
+            let made = value instanceof callable ? async.call(value as callable) : value;
+            if (!isClient(made)) {
+                throw RuntimeError("AuthPlugin: provider ${name} did not return a gebauth client");
+            }
+            this._clients[name] = made;
+        }
+        return this._clients[name];
+    }
+
+    /** The signed-in user of this request, by session or remember-me cookie, or null. */
+    func currentUser(gebweb.Request request): ?any {
+        let result = this.flows().authenticate(request);
+        return result.status == "authenticated" ? result.user : null;
+    }
+
+    /** Whether this user entered a password, passkey or provider sign-in within `recentSeconds`. */
+    func signedInRecently(gebweb.Request request, any user): bool {
+        let flows = this.flows();
+        let data = authentication.loadSession(flows.requireSessionStore(), request.toDict());
+        let owner = flows.userFromSession(data);
+        let at = data[SIGNED_IN_AT] ?? null;
+        return owner != null && flows.users.idOf(owner) == flows.users.idOf(user) && at instanceof int && flows.now() - (at as int) < this.recentSeconds;
+    }
+
+    /** Signs a user in and records it as recent. Use it in your own sign-in routes. */
+    func completeLogin(dict<string, any> request, dict<string, any> response, any user, bool remember = false): dict<string, any> {
+        return this._stamp(request, this.flows().completeLogin(request, response, user, remember));
+    }
+
+    func _stamp(dict<string, any> request, dict<string, any> response): dict<string, any> {
+        let session = this.flows().requireSessionStore();
+        let data = forms.sessionDataForResponse(session, response, request);
+        if (!data.contains("userId")) {
+            /* Waiting for the second factor. */
+            return response;
+        }
+        data[SIGNED_IN_AT] = this.flows().now();
+        return forms.saveSession(
+            session,
+            response,
+            data,
+            gebweb.sessionCookieOptions(this.app(), request),
+            request
+        );
+    }
+
+    /* Password sign-ins happen in Gebweb's own routes, which answer 200 or 303 only on success. */
+    func _noteSignIn(gebweb.Request request, http.Response response): any {
+        if (!request.isMethod("POST") || !SIGN_IN_PATHS.contains(request.path())) {
+            return response;
+        }
+        let raw = response.toDict();
+        return [200, 303].contains(raw["status"]) ? this._stamp(request.toDict(), raw) : response;
+    }
+
+    /** How many ways the user has to sign in, counting a password as one. */
+    func methodCount(any user): int {
+        string id = this.flows().users.idOf(user);
+        return (this.hasPassword(user) ? 1 : 0) + this.store.identities(id).length() + this.store.passkeys(id).length();
+    }
+
+    func hasPassword(any user): bool {
+        return !this.flows().users.passwordHashOf(user).isEmpty();
+    }
+
+    func changed(any user, string change, string label): void {
+        if (this.onMethodChange != null) {
+            async.call(this.onMethodChange as callable, user, change, label);
+        }
+    }
+}
+
+func isClient(any value): bool {
+    return value instanceof oidc.Client || value instanceof providers.GitHub;
+}
+
+func callableOption(dict<string, any> opts, string name): ?callable {
+    let value = opts[name] ?? null;
+    if (value != null && !(value instanceof callable)) {
+        throw ValueError("AuthPlugin: ${name} must be a function");
+    }
+    return value as ?callable;
+}
+
+func pathOption(dict<string, any> opts, string name, string fallback): string {
+    let value = opts[name] ?? fallback;
+    if (!(value instanceof string) || !routes.isLocalPath(value as string)) {
+        throw ValueError("AuthPlugin: ${name} must be a local path");
+    }
+    return value as string;
+}

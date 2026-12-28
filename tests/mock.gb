@@ -1,0 +1,137 @@
+/* Copied from geblang-auth's tests, which other packages cannot import. */
+module gebweb_auth.tests.mock;
+import bytes;
+import crypt;
+import json;
+import url;
+import gebauth.transport as transport;
+
+/* An identity provider that lives in memory, signs real tokens and records every request. */
+export class MockProvider implements transport.Transport {
+    string issuer = "https://id.example";
+    int now = 1800000000;
+    string key;
+    string keyId = "k1";
+    /* Overrides for the next ID token and token response. */
+    dict<string, any> claims = {};
+    dict<string, any> head = {};
+    dict<string, any> tokenFields = {};
+    /* Canned replies by address; they win over the built-in ones. */
+    dict<string, any> replies = {};
+    list<dict<string, any>> requests = [];
+    string nonce = "";
+
+    func MockProvider() {
+        this.key = crypt.generateEcKey();
+    }
+
+    func clock(): callable {
+        return func(): int { return this.now; };
+    }
+
+    func jwks(): dict<string, any> {
+        return crypt.jwks([{"pem": crypt.publicKey(this.key), "kid": this.keyId}]);
+    }
+
+    /* Signs any header and payload, so tests can build tokens crypt would refuse to make. */
+    func sign(dict<string, any> payload, dict<string, any> head = {}, string alg = "ES256", ?string key = null): string {
+        dict<string, any> full = {"alg": alg, "kid": this.keyId};
+        for (name, value in head) {
+            full[name] = value;
+        }
+        string input = part(full) + "." + part(payload);
+        bytes signature = alg == "HS256" ? crypt.hmacBytes("sha256", key as string, input) : crypt.sign(alg, key ?? this.key, input, alg.startsWith("ES") ? {"ecdsaFormat": "raw"} : {});
+        return input + "." + bytes.toBase64Url(signature);
+    }
+
+    func idClaims(): dict<string, any> {
+        dict<string, any> out = {
+            "iss": this.issuer,
+            "sub": "user-1",
+            "aud": "client-1",
+            "iat": this.now,
+            "exp": this.now + 300,
+            "nonce": this.nonce,
+        };
+        for (name, value in this.claims) {
+            if (value == null) {
+                out.remove(name);
+            } else {
+                out[name] = value;
+            }
+        }
+        return out;
+    }
+
+    func configuration(): dict<string, any> {
+        return {
+            "issuer": this.issuer,
+            "authorization_endpoint": this.issuer + "/authorize",
+            "token_endpoint": this.issuer + "/token",
+            "jwks_uri": this.issuer + "/jwks",
+            "userinfo_endpoint": this.issuer + "/userinfo",
+            "end_session_endpoint": this.issuer + "/logout",
+            "revocation_endpoint": this.issuer + "/revoke",
+            "introspection_endpoint": this.issuer + "/introspect",
+            "device_authorization_endpoint": this.issuer + "/device",
+        };
+    }
+
+    func reply(string address, int status, any body): void {
+        this.replies[address] = {
+            "status": status,
+            "body": body instanceof string ? body : json.stringify(body),
+        };
+    }
+
+    func send(string method, string address, dict<string, string> headers, string body): transport.HttpReply {
+        this.requests.push({
+            "method": method,
+            "url": address,
+            "headers": headers,
+            "form": form(body),
+        });
+        let canned = this.replies[address] ?? null;
+        if (canned != null) {
+            return transport.HttpReply(canned["status"] as int, canned["body"] as string);
+        }
+        any data = null;
+        if (address == this.issuer + "/.well-known/openid-configuration") {
+            data = this.configuration();
+        } else if (address == this.issuer + "/jwks") {
+            data = this.jwks();
+        } else if (address == this.issuer + "/token") {
+            data = {
+                "access_token": "at-1",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": this.sign(this.idClaims(), this.head),
+            };
+            for (name, value in this.tokenFields) {
+                data[name] = value;
+            }
+        }
+        return data == null ? transport.HttpReply(404, "") : transport.HttpReply(200, json.stringify(data));
+    }
+
+    func last(): dict<string, any> {
+        return this.requests[this.requests.length() - 1];
+    }
+
+    func countTo(string address): int {
+        return this.requests.filter(func(dict<string, any> r): bool { return r["url"] == address; }).length();
+    }
+}
+
+func part(dict<string, any> value): string {
+    return bytes.toBase64Url(bytes.fromString(json.stringify(value)));
+}
+
+/* The fields of a form body or a URL's query. */
+export func form(string text): dict<string, any> {
+    return url.parse("https://x.example/?" + text)["query"] as dict<string, any>;
+}
+
+export func query(string address): dict<string, any> {
+    return url.parse(address)["query"] as dict<string, any>;
+}

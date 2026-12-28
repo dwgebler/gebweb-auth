@@ -1,0 +1,263 @@
+module gebweb_auth.tests.harness;
+import crypt;
+import db;
+import gebauth.oidc as oidc;
+import gebauth.webauthn as webauthn;
+import gebweb;
+import gebweb_auth;
+import gebweb_auth.tests.authenticator as device;
+import gebweb_auth.tests.mock as mock;
+import web.session as session;
+
+@Entity("accounts")
+export class Account {
+    @Id
+    ?int id = null;
+
+    string email = "";
+
+    string passwordHash = "";
+
+    bool verified = false;
+}
+
+export class Accounts extends gebweb.SqlRepository<Account> {
+    func Accounts(any database) {
+        parent(database, Account);
+    }
+}
+
+export class Users implements gebweb.UserProvider {
+    Accounts accounts;
+
+    func Users(Accounts accounts) {
+        this.accounts = accounts;
+    }
+
+    func findByEmail(string email): ?any {
+        return this.accounts.findOneBy({"email": email.lower()});
+    }
+
+    func findById(string id): ?any {
+        return this.accounts.find(id.toInt());
+    }
+
+    func idOf(any user): string {
+        return (user as Account).id as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as Account).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as Account).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        (user as Account).passwordHash = hash;
+        this.accounts.save(user as Account);
+    }
+
+    func isVerified(any user): bool {
+        return (user as Account).verified;
+    }
+
+    func markVerified(any user): void {
+        (user as Account).verified = true;
+        this.accounts.save(user as Account);
+    }
+}
+
+/* A browser: keeps cookies, and can be told to look cross-site. */
+export class Browser {
+    any client;
+    dict<string, string> cookies = {};
+    dict<string, string> attributes = {};
+    string accept = "application/json";
+    string csrf = "";
+
+    func Browser(any client) {
+        this.client = client;
+    }
+
+    func send(string method, string path, any body = null, dict<string, any> headers = {}, bool crossSite = false): any {
+        dict<string, any> all = {"Accept": this.accept};
+        if (!this.csrf.isEmpty()) {
+            all["X-CSRF-Token"] = this.csrf;
+        }
+        for (name, value in headers) {
+            all[name] = value;
+        }
+        list<string> sent = [];
+        for (name, value in this.cookies) {
+            if (!crossSite || (this.attributes[name] ?? "").contains("SameSite=None")) {
+                sent.push("${name}=${value}");
+            }
+        }
+        all["Cookie"] = sent.join("; ");
+        let reply = this.client.request(method, path, body, all);
+        for (name, value in reply.headers as dict<string, any>) {
+            if (name.lower() != "set-cookie") {
+                continue;
+            }
+            for (raw in value instanceof list ? value as list<any> : [value]) {
+                string line = raw as string;
+                string pair = line.split(";")[0] as string;
+                int eq = pair.indexOf("=");
+                string cookie = pair.substring(0, eq);
+                if (line.contains("Max-Age=0")) {
+                    this.cookies.remove(cookie);
+                } else {
+                    this.cookies[cookie] = pair.substring(eq + 1);
+                    this.attributes[cookie] = line;
+                }
+            }
+        }
+        return reply;
+    }
+
+    func get(string path): any {
+        return this.send("GET", path);
+    }
+
+    func post(string path, any body = {}): any {
+        return this.send("POST", path, body);
+    }
+
+    func password(string email = "ada@example.test"): any {
+        return this.post("/auth/login", {"email": email, "password": "correct horse"});
+    }
+}
+
+class PageController {
+    @Get("/me")
+    @Auth
+    func me(Account user): dict<string, any> {
+        return {"email": user.email};
+    }
+}
+
+export class Harness {
+    db.Connection conn;
+    gebweb.GebwebApp app;
+    gebweb.AuthFlows flows;
+    gebweb_auth.AuthPlugin plugin;
+    Accounts accounts;
+    mock.MockProvider idp;
+    list<string> events = [];
+    list<any> profiles = [];
+    any client;
+
+    func Harness(dict<string, any> opts = {}, bool csrf = false, any store = null, dict<string, any> provider = {}, dict<string, any> site = {}) {
+        this.conn = db.connect("sqlite", ":memory:");
+        this.conn.exec(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)"
+        );
+        this.accounts = Accounts(this.conn);
+        this.idp = mock.MockProvider();
+        let idp = this.idp;
+        this.app = gebweb.app([PageController()]);
+        if (csrf) {
+            gebweb.useCsrf(this.app, {"secret": "csrf-secret-for-adapter-tests-0123456789"});
+        }
+        gebweb.useSession(this.app, store ?? session.memorySessionStore(3600));
+        gebweb.useSignedUrls(this.app, {"keys": ["signed-url-key-for-adapter-tests-0123456789"]});
+        gebweb.useMailer(this.app, gebweb.memoryMailer());
+        this.flows = gebweb.authFlows(this.app, Users(this.accounts), {
+            "connection": this.conn,
+            "secret": "auth-flow-secret-for-tests-0123456789abcdef",
+            "clock": idp.clock(),
+        });
+        gebweb.useAuth(this.app, Account, [this.flows.authenticator()]);
+        gebweb.useAuthFlows(this.app);
+        dict<string, any> client = {
+            "clientId": "client-1",
+            "clientSecret": "secret",
+            "redirectUri": "https://example.com/auth/social/example/callback",
+            "transport": idp,
+            "clock": idp.clock(),
+        };
+        for (name, value in provider) {
+            client[name] = value;
+        }
+        dict<string, any> party = {
+            "id": "example.com",
+            "name": "Example",
+            "origins": ["https://example.com"],
+            "clock": idp.clock(),
+        };
+        for (name, value in site) {
+            party[name] = value;
+        }
+        dict<string, any> settings = {
+            "providers": {"example": func(): any { return oidc.discover(idp.issuer, client); }},
+            "relyingParty": webauthn.RelyingParty(party),
+            "provision": func(any profile): any {
+                this.profiles.push(profile);
+                return profile.email == null ? null : this.addAccount(profile.email, "");
+            },
+            "onMethodChange": func(any user, string change, string label): void {
+                this.events.push("${change} ${label}");
+            },
+            "homePath": "/home",
+            "accountPath": "/account",
+        };
+        for (name, value in opts) {
+            settings[name] = value;
+        }
+        this.plugin = gebweb_auth.AuthPlugin(settings);
+        gebweb.plugin(this.app, this.plugin);
+        this.client = gebweb.TestClient(this.app);
+    }
+
+    func addAccount(string email, string password = "correct horse"): Account {
+        let account = Account();
+        account.email = email;
+        account.passwordHash = password.isEmpty() ? "" : crypt.passwordHash(password, {"algorithm": "bcrypt", "cost": 4});
+        return this.accounts.save(account);
+    }
+
+    func browser(): Browser {
+        return Browser(this.client);
+    }
+
+    /* Goes to the provider and returns the callback's query. */
+    func depart(Browser browser, string path = "/auth/social/example", string method = "GET"): dict<string, any> {
+        let reply = browser.send(method, path, method == "POST" ? {} : null);
+        string address = reply.status == 200 ? reply.json()["url"] as string : (reply.headers["Location"] ?? "") as string;
+        let sent = mock.query(address);
+        this.idp.nonce = (sent["nonce"] ?? "") as string;
+        return {"state": sent["state"] ?? "", "code": "code-1"};
+    }
+
+    func arrive(Browser browser, dict<string, any> params, string provider = "example"): any {
+        return browser.get(
+            "/auth/social/${provider}/callback?state=${params["state"]}&code=${params["code"]}"
+        );
+    }
+
+    func social(Browser browser): any {
+        return this.arrive(browser, this.depart(browser));
+    }
+
+    func enrol(Browser browser, device.Authenticator key, string name = "Laptop"): any {
+        let options = browser.post("/auth/passkeys/options");
+        if (options.status != 200) {
+            return options;
+        }
+        return browser.post("/auth/passkeys", {
+            "name": name,
+            "credential": key.create(options.json() as dict<string, any>),
+        });
+    }
+
+    func passkey(Browser browser, device.Authenticator key, dict<string, any> extra = {}): any {
+        let options = browser.post("/auth/passkeys/login/options");
+        dict<string, any> body = {"credential": key.get(options.json() as dict<string, any>)};
+        for (name, value in extra) {
+            body[name] = value;
+        }
+        return browser.post("/auth/passkeys/login", body);
+    }
+}

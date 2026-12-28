@@ -1,0 +1,407 @@
+import gebweb_auth.tests.harness as harness;
+import db;
+import gebweb;
+import gebweb.transactions as transactions;
+import gebweb_auth.store as storage;
+import test;
+import web.session as session;
+
+/* Another request deletes the row right after this one reads it. */
+class Racing extends transactions.StoreConnection {
+    func Racing(db.Connection conn) {
+        parent(conn);
+    }
+
+    func queryOne(string sql, any ... args): ?dict<string, any> {
+        let row = parent.queryOne(sql, ...args);
+        this.exec("DELETE FROM gebweb_auth_pending");
+        return row;
+    }
+}
+
+class SocialTest extends test.Test {
+    func code(any reply): string {
+        return "${reply.status} ${reply.json()["code"] ?? ""}";
+    }
+
+    @test
+    func aNewPersonIsProvisionedThenRecognised(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true, "name": "Ada"};
+        let b = h.browser();
+        let done = h.social(b);
+        this.assertEquals(303, done.status);
+        this.assertEquals("/home", done.headers["Location"]);
+        this.assertEquals("ada@example.test", b.get("/me").json()["email"]);
+        this.assertFalse(b.cookies.contains("geb_auth_social"));
+        this.assertEquals("Ada", h.profiles[0].name);
+        let again = h.browser();
+        this.assertEquals(303, h.social(again).status);
+        this.assertEquals(200, again.get("/me").status);
+        this.assertEquals(1, h.profiles.length());
+    }
+
+    @test
+    func anUnverifiedAddressIsNotPassedOn(): void {
+        let h = harness.Harness();
+        h.addAccount("ada@example.test");
+        h.idp.claims = {"email": "ada@example.test", "email_verified": false};
+        let b = h.browser();
+        this.assertEquals("403 account_not_linked", this.code(h.social(b)));
+        this.assertNull(h.profiles[0].email);
+        this.assertEquals(401, b.get("/me").status);
+    }
+
+    @test
+    func withoutProvisioningOnlyLinkedAccountsSignIn(): void {
+        let h = harness.Harness({"provision": null});
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        this.assertEquals("403 account_not_linked", this.code(h.social(h.browser())));
+    }
+
+    @test
+    func aCallbackWorksOnceAndOnlyInTheBrowserThatStartedIt(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let b = h.browser();
+        let params = h.depart(b);
+        /* The victim of a login CSRF has no flow cookie. */
+        this.assertEquals("400 flow_expired", this.code(h.arrive(h.browser(), params)));
+        let kept = b.cookies.copy();
+        this.assertEquals(303, h.arrive(b, params).status);
+        b.cookies = kept;
+        this.assertEquals("400 flow_expired", this.code(h.arrive(b, params)));
+    }
+
+    @test
+    func aFailedCallbackAlsoUsesUpTheFlow(): void {
+        let h = harness.Harness();
+        let b = h.browser();
+        let params = h.depart(b);
+        let kept = b.cookies.copy();
+        this.assertEquals(
+            "400 state_mismatch",
+            this.code(h.arrive(b, {"state": "wrong", "code": "x"}))
+        );
+        b.cookies = kept;
+        this.assertEquals("400 flow_expired", this.code(h.arrive(b, params)));
+    }
+
+    @test
+    func flowsExpire(): void {
+        let h = harness.Harness();
+        let b = h.browser();
+        let params = h.depart(b);
+        h.idp.now += 601;
+        this.assertEquals("400 flow_expired", this.code(h.arrive(b, params)));
+    }
+
+    @test
+    func returnPathsStayOnTheSite(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let cases = {
+            "/reports?x=1": "/reports?x=1",
+            "//evil.example": "/home",
+            "/%5Cevil.example": "/home",
+            "/%09/evil.example": "/home",
+            "https://evil.example": "/home",
+        };
+        for (given, wanted in cases) {
+            let b = h.browser();
+            let params = h.depart(b, "/auth/social/example?return_to=" + given.replace("?", "%3F"));
+            this.assertEquals(wanted, h.arrive(b, params).headers["Location"]);
+        }
+    }
+
+    @test
+    func twoFactorStillApplies(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let b = h.browser();
+        h.social(b);
+        let user = h.flows.users.findByEmail("ada@example.test");
+        let secret = h.flows.beginTotpEnrollment(user)["secret"] as string;
+        this.assertNotNull(h.flows.confirmTotpEnrollment(user, gebweb.totpCode(secret, h.idp.now)));
+        let again = h.browser();
+        this.assertEquals("/auth/two-factor", h.social(again).headers["Location"]);
+        this.assertEquals(401, again.get("/me").status);
+        this.assertEquals(
+            "401 sign_in",
+            this.code(again.post("/auth/passkeys/options"))
+        );
+        h.idp.now += 30;
+        this.assertEquals(
+            200,
+            again.post("/auth/two-factor", {"code": gebweb.totpCode(secret, h.idp.now)}).status
+        );
+        this.assertEquals(true, again.get("/auth/methods").json()["canChange"]);
+    }
+
+    @test
+    func linkingNeedsARecentSignIn(): void {
+        let h = harness.Harness();
+        h.addAccount("ada@example.test");
+        let b = h.browser();
+        this.assertEquals("401 sign_in", this.code(b.post("/auth/social/example/link")));
+        b.password();
+        h.idp.now += 900;
+        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/social/example/link")));
+        b.password();
+        let done = h.arrive(b, h.depart(b, "/auth/social/example/link", "POST"));
+        this.assertEquals("/account", done.headers["Location"]);
+        this.assertEquals("identity_added ", h.events[0]);
+        this.assertEquals("example", b.get("/auth/methods").json()["identities"][0]["provider"]);
+        let other = h.browser();
+        this.assertEquals(303, h.social(other).status);
+        this.assertEquals("ada@example.test", other.get("/me").json()["email"]);
+    }
+
+    @test
+    func aRememberedSignInIsNotRecent(): void {
+        let h = harness.Harness();
+        h.addAccount("ada@example.test");
+        let b = h.browser();
+        b.post("/auth/login", {
+            "email": "ada@example.test",
+            "password": "correct horse",
+            "remember": true,
+        });
+        b.cookies.remove("geb_sid");
+        this.assertEquals(200, b.get("/me").status);
+        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/social/example/link")));
+    }
+
+    @test
+    func aFailedPasswordDoesNotRefreshAnOldSession(): void {
+        let h = harness.Harness();
+        h.addAccount("ada@example.test");
+        let b = h.browser();
+        b.password();
+        h.idp.now += 1000;
+        b.post("/auth/login", {"email": "ada@example.test", "password": "wrong"});
+        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/social/example/link")));
+    }
+
+    @test
+    func aProviderAccountLinksToOneUser(): void {
+        let h = harness.Harness();
+        h.addAccount("ada@example.test");
+        h.addAccount("bob@example.test");
+        let ada = h.browser();
+        ada.password();
+        h.arrive(ada, h.depart(ada, "/auth/social/example/link", "POST"));
+        let bob = h.browser();
+        bob.password("bob@example.test");
+        this.assertEquals(
+            "409 already_linked",
+            this.code(h.arrive(bob, h.depart(bob, "/auth/social/example/link", "POST")))
+        );
+    }
+
+    @test
+    func aLinkCannotFinishForAnotherOrSignedOutUser(): void {
+        let h = harness.Harness();
+        h.addAccount("ada@example.test");
+        h.addAccount("bob@example.test");
+        for (change in [
+            func(any b): void {
+                b.password("bob@example.test");
+            },
+            func(any b): void {
+                b.post("/auth/logout");
+            },
+            func(any b): void {
+                h.flows.invalidateSessions("1");
+            },
+        ]) {
+            let b = h.browser();
+            b.password();
+            let params = h.depart(b, "/auth/social/example/link", "POST");
+            change(b);
+            this.assertEquals("401 sign_in", this.code(h.arrive(b, params)));
+        }
+        this.assertEquals([], h.plugin.store.identities("1"));
+    }
+
+    @test
+    func postedCallbacksWorkAcrossSites(): void {
+        for (csrf in [false, true]) {
+            let h = harness.Harness({}, csrf, null, {"params": {"response_mode": "form_post"}});
+            h.addAccount("ada@example.test");
+            h.idp.claims = {"email": "new@example.test", "email_verified": true};
+            let b = h.browser();
+            let params = h.depart(b);
+            this.assertTrue(b.attributes["geb_auth_social"].contains("; Secure; SameSite=None"));
+            params["user"] = "{\"name\":{\"firstName\":\"Ada\",\"lastName\":\"L\"}}";
+            let headers = {"Content-Type": "application/x-www-form-urlencoded"};
+            string form = "state=${params["state"]}&code=code-1&user=%7B%22name%22%3A%7B%22firstName%22%3A%22Ada%22%7D%7D";
+            let done = b.send("POST", "/auth/social/example/callback", form, headers, true);
+            this.assertEquals("/home", done.headers["Location"]);
+            this.assertEquals("Ada", h.profiles[0].name);
+            this.assertEquals(200, b.get("/me").status);
+        }
+    }
+
+    @test
+    func anAppleStyleLinkWorksWithoutTheSessionCookie(): void {
+        let h = harness.Harness({}, false, null, {"params": {"response_mode": "form_post"}});
+        h.addAccount("ada@example.test");
+        let b = h.browser();
+        b.password();
+        let params = h.depart(b, "/auth/social/example/link", "POST");
+        let headers = {"Content-Type": "application/x-www-form-urlencoded"};
+        let done = b.send(
+            "POST",
+            "/auth/social/example/callback",
+            "state=${params["state"]}&code=c",
+            headers,
+            true
+        );
+        this.assertEquals("/account", done.headers["Location"]);
+        this.assertEquals(1, h.plugin.store.identities("1").length());
+    }
+
+    @test
+    func anAppleStyleLinkFailsOnceSessionsAreEnded(): void {
+        let h = harness.Harness({}, false, null, {"params": {"response_mode": "form_post"}});
+        h.addAccount("ada@example.test");
+        let b = h.browser();
+        b.password();
+        let params = h.depart(b, "/auth/social/example/link", "POST");
+        h.flows.invalidateSessions("1");
+        let headers = {"Content-Type": "application/x-www-form-urlencoded"};
+        let done = b.send(
+            "POST",
+            "/auth/social/example/callback",
+            "state=${params["state"]}&code=c",
+            headers,
+            true
+        );
+        this.assertEquals("401 sign_in", this.code(done));
+        this.assertEquals([], h.plugin.store.identities("1"));
+    }
+
+    @test
+    func aCallbackMustUseTheProviderThatWasStarted(): void {
+        let h = harness.Harness({
+            "providers": {
+                "example": func(): any { return this.fail("unused"); },
+                "other": func(): any { return this.fail("unused"); },
+            },
+        });
+        string token = h.plugin.store.putPending(
+            "social",
+            {"provider": "example", "mode": "login"},
+            60
+        );
+        let b = h.browser();
+        b.cookies["geb_auth_social"] = token;
+        this.assertEquals(
+            "400 flow_expired",
+            this.code(h.arrive(b, {"state": "s", "code": "c"}, "other"))
+        );
+    }
+
+    @test
+    func ofTwoSimultaneousRequestsOneGetsTheFlow(): void {
+        let h = harness.Harness();
+        let store = h.plugin.store;
+        string token = store.putPending("social", {"a": 1}, 60);
+        let racing = storage.Store(func(): any { return Racing(h.conn); }, h.idp.clock());
+        this.assertNull(racing.takePending("social", token));
+    }
+
+    @test
+    func theCookieSessionStoreCannotReplayAFlow(): void {
+        let store = session.cookieSessionStore("0123456789abcdef".repeat(4));
+        let h = harness.Harness({}, false, store);
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let b = h.browser();
+        let params = h.depart(b);
+        let kept = b.cookies.copy();
+        this.assertEquals(303, h.arrive(b, params).status);
+        this.assertEquals(200, b.get("/me").status);
+        this.assertEquals(true, b.get("/auth/methods").json()["canChange"]);
+        b.cookies = kept;
+        this.assertEquals("400 flow_expired", this.code(h.arrive(b, params)));
+    }
+
+    @test
+    func browsersGetMessagesInsteadOfJson(): void {
+        let h = harness.Harness({"provision": null});
+        let b = h.browser();
+        b.accept = "text/html";
+        let done = h.social(b);
+        this.assertEquals(303, done.status);
+        this.assertEquals("/auth/login", done.headers["Location"]);
+        this.assertTrue(b.get("/auth/login").text().contains("No account is linked"));
+        let params = h.depart(b);
+        let refused = b.get(
+            "/auth/social/example/callback?error=access_denied&state=${params["state"]}"
+        );
+        this.assertEquals(303, refused.status);
+        this.assertTrue(b.get("/auth/login").text().contains("You cancelled the sign-in."));
+    }
+
+    @test
+    func anUnreachableProviderFailsPolitelyAndRecovers(): void {
+        let h = harness.Harness();
+        string address = h.idp.issuer + "/.well-known/openid-configuration";
+        h.idp.reply(address, 500, "");
+        this.assertEquals(
+            "502 provider_unavailable",
+            this.code(h.browser().get("/auth/social/example"))
+        );
+        this.assertEquals("404 unknown_provider", this.code(h.browser().get("/auth/social/nope")));
+        h.idp.replies = {};
+        this.assertEquals(303, h.browser().get("/auth/social/example").status);
+    }
+
+    @test
+    func backchannelLogoutEndsSessionsOnce(): void {
+        let h = harness.Harness({}, true);
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let b = h.browser();
+        h.social(b);
+        let token = h.idp.sign({
+            "iss": h.idp.issuer,
+            "aud": "client-1",
+            "sub": "user-1",
+            "iat": h.idp.now,
+            "exp": h.idp.now + 120,
+            "jti": "j1",
+            "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+        });
+        let headers = {"Content-Type": "application/x-www-form-urlencoded"};
+        let post = func(string text): any {
+            return h.browser().send(
+                "POST",
+                "/auth/social/example/backchannel-logout",
+                "logout_token=" + text,
+                headers
+            );
+        };
+        this.assertEquals(400, post(token + "x").status);
+        this.assertEquals(200, b.get("/me").status);
+        this.assertEquals(200, post(token).status);
+        this.assertEquals(401, b.get("/me").status);
+        h.social(b);
+        this.assertEquals(200, post(token).status);
+        this.assertEquals(200, b.get("/me").status);
+    }
+
+    @test
+    func theLastMethodCannotBeRemoved(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let b = h.browser();
+        h.social(b);
+        string id = b.get("/auth/methods").json()["identities"][0]["id"] as string;
+        this.assertEquals("409 last_method", this.code(b.post("/auth/identities/${id}/remove")));
+        h.flows.users.setPasswordHash(h.flows.users.findById("1"), "set");
+        this.assertEquals(200, b.post("/auth/identities/${id}/remove").status);
+        this.assertEquals("identity_removed ada@example.test", h.events[0]);
+        this.assertEquals("404 not_found", this.code(b.post("/auth/identities/${id}/remove")));
+    }
+}

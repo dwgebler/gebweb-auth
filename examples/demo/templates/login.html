@@ -1,0 +1,30 @@
+{% extends "layout.html" %}
+{% block content %}
+<h1>Sign in</h1>
+<p role="alert" id="error">{{ error }}</p>
+<form method="post" action="/auth/login">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <label>Email <input name="email" type="email" required autocomplete="username webauthn"></label>
+  <label>Password <input name="password" type="password" required autocomplete="current-password"></label>
+  <button>Sign in</button>
+</form>
+<button id="passkey" hidden>Sign in with a passkey</button>
+{% for name in authProviders %}<p><a href="/auth/social/{{ name }}">Continue with {{ name }}</a></p>{% endfor %}
+<script type="module" nonce="{{ cspNonce }}">
+  import { signInWithPasskey, supported } from "/auth/passkeys.js";
+  const button = document.getElementById("passkey");
+  button.hidden = !supported();
+  const run = async (options) => {
+    try {
+      location.assign((await signInWithPasskey(options)).redirect);
+    } catch (error) {
+      /* Cancelling, or replacing the autofill request with the button, is not a failure. */
+      if (!["NotAllowedError", "AbortError"].includes(error.name)) {
+        document.getElementById("error").textContent = error.message;
+      }
+    }
+  };
+  button.onclick = () => run({});
+  if (await window.PublicKeyCredential?.isConditionalMediationAvailable?.()) run({ autofill: true });
+</script>
+{% endblock %}

@@ -1,0 +1,62 @@
+module gebweb_auth.script;
+import gebauth.webauthn.browser as browser;
+
+/* `register` and `signIn` come from gebauth; these two add the calls to this package's routes. */
+const string ROUTES = '''
+const post = async (path, body) => {
+  const token = document.querySelector('meta[name="csrf-token"]');
+  const headers = { "Content-Type": "application/json", Accept: "application/json" };
+  if (token) headers["X-CSRF-Token"] = token.content;
+  const reply = await fetch(path, {
+    method: "POST",
+    headers,
+    credentials: "same-origin",
+    body: JSON.stringify(body),
+  });
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok) {
+    const error = new Error(data.detail || "The request failed.");
+    error.status = reply.status;
+    error.code = data.code || "";
+    throw error;
+  }
+  return data;
+};
+
+/* Adds a passkey for the signed-in user. */
+export async function addPasskey(name = "") {
+  const options = await post("/auth/passkeys/options", {});
+  return post("/auth/passkeys", { name, credential: await register(options) });
+}
+
+/* An autofill request can wait for as long as the page is open, so it is renewed before it expires. */
+const autofillCredential = async () => {
+  for (;;) {
+    const options = await post("/auth/passkeys/login/options", {});
+    let renew = false;
+    const waiting = signIn(options, { autofill: true });
+    const request = pending;
+    const timer = setTimeout(() => {
+      renew = true;
+      request.abort(new DOMException("Renewing the request", "AbortError"));
+    }, options.timeout * 0.8);
+    try {
+      return await waiting;
+    } catch (error) {
+      if (!renew) throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+};
+
+/* Signs in and resolves to {status, redirect}. Send the browser to `redirect`. */
+export async function signInWithPasskey({ autofill = false, returnTo = "" } = {}) {
+  const credential = autofill
+    ? await autofillCredential()
+    : await signIn(await post("/auth/passkeys/login/options", {}));
+  return post("/auth/passkeys/login", { credential, returnTo });
+}
+''';
+
+export const string SCRIPT = browser.SCRIPT + ROUTES;

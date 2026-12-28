@@ -1,0 +1,210 @@
+import crypt;
+import gebweb;
+import gebweb_auth;
+import gebweb_auth.script as script;
+import gebweb_auth.tests.authenticator as device;
+import gebweb_auth.tests.harness as harness;
+import test;
+
+class PasskeyTest extends test.Test {
+    func code(any reply): string {
+        return "${reply.status} ${reply.json()["code"] ?? ""}";
+    }
+
+    func signedIn(harness.Harness h, string email = "ada@example.test"): harness.Browser {
+        if (h.flows.users.findByEmail(email) == null) {
+            h.addAccount(email);
+        }
+        let b = h.browser();
+        b.password(email);
+        return b;
+    }
+
+    @test
+    func addsAPasskeyAndSignsInWithIt(): void {
+        let h = harness.Harness();
+        let key = device.Authenticator();
+        let b = this.signedIn(h);
+        this.assertEquals(201, h.enrol(b, key).status);
+        this.assertEquals("passkey_added Laptop", h.events[0]);
+        let other = h.browser();
+        let done = h.passkey(other, key, {"returnTo": "/reports"});
+        this.assertEquals({"status": "ok", "redirect": "/reports"}, done.json());
+        this.assertEquals("ada@example.test", other.get("/me").json()["email"]);
+        this.assertEquals(true, other.get("/auth/methods").json()["canChange"]);
+        this.assertEquals(
+            "/home",
+            h.passkey(h.browser(), key, {"returnTo": "//evil.example"}).json()["redirect"]
+        );
+    }
+
+    @test
+    func addingNeedsARecentSignIn(): void {
+        let h = harness.Harness();
+        this.assertEquals("401 sign_in", this.code(h.browser().post("/auth/passkeys/options")));
+        let b = this.signedIn(h);
+        let options = b.post("/auth/passkeys/options").json();
+        h.idp.now += 299;
+        h.plugin.recentSeconds = 299;
+        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/passkeys/options")));
+        let answer = {"credential": device.Authenticator().create(options as dict<string, any>)};
+        this.assertEquals("403 sign_in_again", this.code(b.post("/auth/passkeys", answer)));
+    }
+
+    @test
+    func anAnswerWorksOnce(): void {
+        let h = harness.Harness();
+        let key = device.Authenticator();
+        h.enrol(this.signedIn(h), key);
+        let b = h.browser();
+        let answer = {
+            "credential": key.get(
+                b.post("/auth/passkeys/login/options").json() as dict<string, any>
+            ),
+        };
+        let kept = b.cookies.copy();
+        this.assertEquals(
+            "400 flow_expired",
+            this.code(h.browser().post("/auth/passkeys/login", answer))
+        );
+        this.assertEquals(200, b.post("/auth/passkeys/login", answer).status);
+        b.cookies = kept;
+        this.assertEquals("400 flow_expired", this.code(b.post("/auth/passkeys/login", answer)));
+    }
+
+    @test
+    func aSignInFlowCannotRegister(): void {
+        let h = harness.Harness();
+        let b = this.signedIn(h);
+        b.post("/auth/passkeys/options");
+        let options = b.post("/auth/passkeys/login/options").json() as dict<string, any>;
+        options["user"] = {"id": "eA"};
+        let answer = {"credential": device.Authenticator().create(options)};
+        this.assertEquals("400 flow_expired", this.code(b.post("/auth/passkeys", answer)));
+    }
+
+    @test
+    func aRegistrationBelongsToTheUserWhoStartedIt(): void {
+        let h = harness.Harness();
+        let b = this.signedIn(h);
+        let options = b.post("/auth/passkeys/options").json() as dict<string, any>;
+        h.addAccount("bob@example.test");
+        b.password("bob@example.test");
+        let answer = {"credential": device.Authenticator().create(options)};
+        this.assertEquals("400 flow_expired", this.code(b.post("/auth/passkeys", answer)));
+    }
+
+    @test
+    func aPasskeyBelongsToOneUser(): void {
+        let h = harness.Harness();
+        let key = device.Authenticator();
+        h.enrol(this.signedIn(h), key);
+        this.assertEquals(
+            "409 already_registered",
+            this.code(h.enrol(this.signedIn(h, "bob@example.test"), key))
+        );
+        let b = h.browser();
+        h.passkey(b, key);
+        this.assertEquals("401", "${b.get("/me").status}");
+    }
+
+    @test
+    func unknownAndForgedPasskeysAreRefused(): void {
+        let h = harness.Harness();
+        let key = device.Authenticator();
+        this.assertEquals("401 unknown_passkey", this.code(h.passkey(h.browser(), key)));
+        h.enrol(this.signedIn(h), key);
+        key.key = crypt.generateEcKey();
+        let b = h.browser();
+        this.assertEquals("401 bad_signature", this.code(h.passkey(b, key)));
+        this.assertEquals(401, b.get("/me").status);
+        this.assertEquals(
+            "401 malformed_response",
+            this.code(h.passkey(b, key, {"credential": "x"}))
+        );
+    }
+
+    @test
+    func onlyAVerifiedPasskeyCountsAsTwoFactors(): void {
+        let h = harness.Harness();
+        let key = device.Authenticator();
+        h.enrol(this.signedIn(h), key);
+        let user = h.flows.users.findByEmail("ada@example.test");
+        let secret = h.flows.beginTotpEnrollment(user)["secret"] as string;
+        h.flows.confirmTotpEnrollment(user, gebweb.totpCode(secret, h.idp.now));
+        this.assertEquals("ok", h.passkey(h.browser(), key).json()["status"]);
+        key.flags = 0x19;
+        let b = h.browser();
+        this.assertEquals("two_factor_required", h.passkey(b, key).json()["status"]);
+        this.assertEquals(401, b.get("/me").status);
+    }
+
+    @test
+    func secondPasskeysShareTheUserHandle(): void {
+        let h = harness.Harness();
+        let b = this.signedIn(h);
+        let first = device.Authenticator();
+        let second = device.Authenticator();
+        h.enrol(b, first);
+        h.enrol(b, second, "");
+        this.assertEquals(first.userHandle, second.userHandle);
+        let listed = b.get("/auth/methods").json()["passkeys"] as list<any>;
+        this.assertEquals(["Laptop", "Passkey"], [p["label"] for p in listed].sorted());
+        this.assertEquals(200, h.passkey(h.browser(), second).status);
+    }
+
+    @test
+    func renamesAndRemoves(): void {
+        let h = harness.Harness();
+        let key = device.Authenticator();
+        let b = this.signedIn(h);
+        h.enrol(b, key);
+        string id = b.get("/auth/methods").json()["passkeys"][0]["id"] as string;
+        let bob = this.signedIn(h, "bob@example.test");
+        this.assertEquals("404 not_found", this.code(bob.post("/auth/passkeys/${id}/remove")));
+        this.assertEquals(
+            "404 not_found",
+            this.code(bob.post("/auth/passkeys/${id}/rename", {"name": "x"}))
+        );
+        this.assertEquals(200, b.post("/auth/passkeys/${id}/rename", {"name": "Phone"}).status);
+        this.assertEquals("Phone", b.get("/auth/methods").json()["passkeys"][0]["label"]);
+        this.assertEquals(200, b.post("/auth/passkeys/${id}/remove").status);
+        this.assertEquals("401 unknown_passkey", this.code(h.passkey(h.browser(), key)));
+    }
+
+    @test
+    func csrfProtectsTheRoutes(): void {
+        let h = harness.Harness({}, true);
+        this.assertEquals(403, h.browser().post("/auth/passkeys/login/options").status);
+    }
+
+    @test
+    func theSignCountIsStored(): void {
+        let h = harness.Harness({}, false, null, {}, {"rejectSignCountRegression": true});
+        let key = device.Authenticator();
+        h.enrol(this.signedIn(h), key);
+        key.signCount = 5;
+        this.assertEquals(200, h.passkey(h.browser(), key).status);
+        this.assertEquals("401 sign_count_regressed", this.code(h.passkey(h.browser(), key)));
+    }
+
+    @test
+    func servesTheScriptAndRefusesBadOptions(): void {
+        let h = harness.Harness();
+        let reply = h.browser().get("/auth/passkeys.js");
+        this.assertTrue((reply.headers["Content-Type"] as string).startsWith("text/javascript"));
+        this.assertEquals(script.SCRIPT, reply.text());
+        for (bad in [{"provider": {}}, {"providers": {"Bad Name": 1}}, {"providers": {"x": 1}}, {"homePath": "//x"}, {"recentSeconds": 0}, {"relyingParty": {}}]) {
+            this.assertThrowsOf(
+                func(): any { return gebweb_auth.AuthPlugin(bad as dict<string, any>); },
+                "ValueError"
+            );
+        }
+    }
+
+    @test
+    func withoutARelyingPartyThereAreNoPasskeyRoutes(): void {
+        let h = harness.Harness({"relyingParty": null});
+        this.assertEquals(404, h.browser().get("/auth/passkeys.js").status);
+    }
+}

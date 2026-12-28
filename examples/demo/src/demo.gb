@@ -1,0 +1,157 @@
+import crypt;
+import db;
+import gebauth.providers as providers;
+import gebauth.webauthn as webauthn;
+import gebweb;
+import gebweb_auth;
+import sys;
+import web.session as session;
+
+/*
+ * A small app with passwords, passkeys and, when configured, Google and
+ * GitHub sign-in. Accounts live in memory. See examples/demo/README.md.
+ */
+
+@Entity("users")
+class User {
+    @Id
+    ?int id = null;
+
+    string email = "";
+
+    string passwordHash = "";
+
+    bool verified = false;
+}
+
+class UserRepository extends gebweb.SqlRepository<User> {
+    func UserRepository(db.Connection conn) {
+        parent(conn, User);
+    }
+}
+
+class Users implements gebweb.UserProvider {
+    UserRepository users;
+
+    func Users(UserRepository users) {
+        this.users = users;
+    }
+
+    func findByEmail(string email): ?any {
+        return this.users.findOneBy({"email": email.lower()});
+    }
+
+    func findById(string id): ?any {
+        return this.users.find(id.toInt());
+    }
+
+    func idOf(any user): string {
+        return (user as User).id as string;
+    }
+
+    func emailOf(any user): string {
+        return (user as User).email;
+    }
+
+    func passwordHashOf(any user): string {
+        return (user as User).passwordHash;
+    }
+
+    func setPasswordHash(any user, string hash): void {
+        (user as User).passwordHash = hash;
+        this.users.save(user as User);
+    }
+
+    func isVerified(any user): bool {
+        return (user as User).verified;
+    }
+
+    func markVerified(any user): void {
+        (user as User).verified = true;
+        this.users.save(user as User);
+    }
+}
+
+class Pages extends gebweb.Controller {
+    func Pages() {
+        parent();
+    }
+
+    @Get("/")
+    func home(gebweb.Request request): any {
+        return this.view(request, "home.html", {});
+    }
+
+    @Get("/account")
+    @Auth
+    func account(gebweb.Request request, User user): any {
+        return this.view(request, "account.html", {"email": user.email});
+    }
+}
+
+string port = sys.getenv("PORT") ?? "8080";
+string site = "http://localhost:${port}";
+string secret = sys.getenv("AUTH_SECRET") ?? crypt.sha256("demo only: " + port);
+
+let conn = db.connect("sqlite", ":memory:");
+conn.exec(
+    "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, verified BOOLEAN NOT NULL)"
+);
+let repository = UserRepository(conn);
+
+func addUser(string email, string password): User {
+    let user = User();
+    user.email = email.lower();
+    user.passwordHash = password.isEmpty() ? "" : crypt.passwordHash(password);
+    user.verified = true;
+    return repository.save(user);
+}
+
+addUser("ada@example.test", "correct horse");
+
+let app = gebweb.app([Pages()]);
+gebweb.useViews(app, "templates");
+gebweb.useSession(app, session.memorySessionStore(3600));
+gebweb.useCsrf(app, {"secret": secret});
+gebweb.useSignedUrls(app, {"keys": [secret]});
+gebweb.useMailer(app, gebweb.memoryMailer());
+let flows = gebweb.authFlows(app, Users(repository), {
+    "connection": conn,
+    "secret": secret,
+    "issuer": "Demo",
+});
+gebweb.useAuth(app, User, [flows.authenticator()]);
+gebweb.useAuthFlows(app, {"homePath": "/account", "views": {"login": "login.html"}});
+
+dict<string, any> social = {};
+for (name, make in {"google": providers.google, "github": providers.github}) {
+    ?string id = sys.getenv(name.upper() + "_CLIENT_ID");
+    ?string key = sys.getenv(name.upper() + "_CLIENT_SECRET");
+    if (id != null && key != null) {
+        social[name] = func(): any {
+            return make({
+                "clientId": id,
+                "clientSecret": key,
+                "redirectUri": "${site}/auth/social/${name}/callback",
+            });
+        };
+    }
+}
+
+gebweb.plugin(
+    app,
+    gebweb_auth.AuthPlugin({
+        "providers": social,
+        "relyingParty": webauthn.RelyingParty({"id": "localhost", "name": "Demo", "origins": [site]}),
+        "provision": func(any profile): any {
+            if (profile.email == null || repository.findOneBy({"email": (profile.email as string).lower()}) != null) {
+                /* The address is taken: its owner must sign in and link instead. */
+                return null;
+            }
+            return addUser(profile.email as string, "");
+        },
+        "homePath": "/account",
+        "accountPath": "/account",
+    })
+);
+gebweb.serve(app, "127.0.0.1:${port}");

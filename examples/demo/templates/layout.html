@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>Demo</title>
+  <style>body{font:16px/1.5 system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem}input{display:block;width:100%;padding:.4rem;box-sizing:border-box}button{padding:.4rem .8rem;margin:.5rem 0}[role=alert]{color:#a00}</style>
+</head>
+<body>
+{% if flashes['success'] is defined %}{% for m in flashes['success'] %}<p role="status">{{ m }}</p>{% endfor %}{% endif %}
+{% if flashes['error'] is defined %}{% for m in flashes['error'] %}<p role="alert">{{ m }}</p>{% endfor %}{% endif %}
+{% block content %}{% endblock %}
+</body>
+</html>

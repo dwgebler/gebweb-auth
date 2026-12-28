@@ -1,0 +1,255 @@
+module gebweb_auth.store;
+import crypt;
+import db;
+import json;
+import secrets;
+import gebauth.oidc as oidc;
+import gebauth.webauthn as webauthn;
+import gebweb.transactions as transactions;
+
+/* Keys are hashes because a passkey id can be longer than MySQL allows in an index. */
+const list<string> TABLES = [
+    "CREATE TABLE IF NOT EXISTS gebweb_auth_identities (id VARCHAR(64) NOT NULL PRIMARY KEY, user_id VARCHAR(255) NOT NULL, provider VARCHAR(64) NOT NULL, issuer VARCHAR(255) NOT NULL, subject VARCHAR(255) NOT NULL, label VARCHAR(255) NOT NULL, created_at BIGINT NOT NULL, last_used_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gebweb_auth_passkeys (id VARCHAR(64) NOT NULL PRIMARY KEY, user_id VARCHAR(255) NOT NULL, label VARCHAR(255) NOT NULL, credential TEXT NOT NULL, created_at BIGINT NOT NULL, last_used_at BIGINT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS gebweb_auth_pending (id VARCHAR(64) NOT NULL PRIMARY KEY, kind VARCHAR(32) NOT NULL, data TEXT NOT NULL, expires_at BIGINT NOT NULL)",
+];
+
+const dict<string, string> INDEXES = {
+    "gebweb_auth_identities_user": "gebweb_auth_identities (user_id)",
+    "gebweb_auth_passkeys_user": "gebweb_auth_passkeys (user_id)",
+    "gebweb_auth_pending_expiry": "gebweb_auth_pending (expires_at)",
+};
+
+/** Creates this package's tables when they are missing. Safe to call at every start. */
+export func install(db.Connection conn): void {
+    for (sql in TABLES) {
+        conn.exec(sql);
+    }
+    for (name, target in INDEXES) {
+        if (conn.driver() != "mysql") {
+            conn.exec("CREATE INDEX IF NOT EXISTS ${name} ON ${target}");
+            continue;
+        }
+        let found = conn.query("SELECT index_name FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = ?", name).all();
+        if (found.isEmpty()) {
+            conn.exec("CREATE INDEX ${name} ON ${target}");
+        }
+    }
+}
+
+export func passkeyKey(string credentialId): string {
+    return crypt.sha256(credentialId);
+}
+
+/* JSON keeps the pair unambiguous whatever characters either part holds. */
+func identityKey(string issuer, string subject): string {
+    return crypt.sha256(json.stringify([issuer, subject]));
+}
+
+/* Column limits, in characters. */
+func clip(string text): string {
+    return text.length() > 255 ? text.substring(0, 255) : text;
+}
+
+/** Identities, passkeys and unfinished sign-ins, in the account flows' database. */
+export class Store {
+    callable _connection;
+    callable _now;
+
+    /** `connection` returns a `StoreConnection`, so writes join the request's transaction. */
+    func Store(callable connection, callable now) {
+        this._connection = connection;
+        this._now = now;
+    }
+
+    func sql(): transactions.StoreConnection {
+        return (this._connection)() as transactions.StoreConnection;
+    }
+
+    func now(): int {
+        return (this._now)() as int;
+    }
+
+    /* ----- unfinished sign-ins ----- */
+
+    /** Keeps `data` for `ttl` seconds and returns the secret that retrieves it. */
+    func putPending(string kind, dict<string, any> data, int ttl): string {
+        string token = secrets.randomHex(32);
+        int now = this.now();
+        this.sql().exec("DELETE FROM gebweb_auth_pending WHERE expires_at <= ?", now);
+        this.sql().exec(
+            "INSERT INTO gebweb_auth_pending (id, kind, data, expires_at) VALUES (?, ?, ?, ?)",
+            crypt.sha256(token),
+            kind,
+            json.stringify(data),
+            now + ttl
+        );
+        return token;
+    }
+
+    /**
+     * Retrieves and deletes in one step, so of two requests with the same
+     * token only one gets the data. The deletion survives a rollback.
+     */
+    func takePending(string kind, string token): ?dict<string, any> {
+        string id = crypt.sha256(token);
+        let row = this.sql().queryOne(
+            "SELECT data FROM gebweb_auth_pending WHERE id = ? AND kind = ? AND expires_at > ?",
+            id,
+            kind,
+            this.now()
+        );
+        if (row == null) {
+            return null;
+        }
+        let gone = this.sql().durable(func(transactions.StoreConnection sql): any {
+            return sql.exec("DELETE FROM gebweb_auth_pending WHERE id = ?", id);
+        }) as dict<string, any>;
+        if ((gone["rowsAffected"] as int) != 1) {
+            return null;
+        }
+        return json.parse(row["data"] as string) as dict<string, any>;
+    }
+
+    /** False when `id` was already seen, for messages that must act only once. */
+    func firstUse(string kind, string id, int expiresAt): bool {
+        this.sql().exec("DELETE FROM gebweb_auth_pending WHERE expires_at <= ?", this.now());
+        return this.sql().tryExec(
+            "INSERT INTO gebweb_auth_pending (id, kind, data, expires_at) VALUES (?, ?, '{}', ?)",
+            crypt.sha256(json.stringify([kind, id])),
+            kind,
+            expiresAt
+        );
+    }
+
+    /* ----- identities ----- */
+
+    func userOfIdentity(oidc.Login login): ?string {
+        let row = this.sql().queryOne(
+            "SELECT user_id FROM gebweb_auth_identities WHERE id = ?",
+            identityKey(login.issuer, login.subject)
+        );
+        return row == null ? null : row["user_id"] as string;
+    }
+
+    func usersOfSubject(string provider, string subject): list<string> {
+        let rows = this.sql().query("SELECT user_id FROM gebweb_auth_identities WHERE provider = ? AND subject = ?", provider, subject).all();
+        return [row["user_id"] as string for row in rows];
+    }
+
+    /** Links a provider account to a user. False when it is already linked to anyone. */
+    func addIdentity(string userId, string provider, oidc.Login login, string label): bool {
+        int now = this.now();
+        return this.sql().tryExec(
+            "INSERT INTO gebweb_auth_identities (id, user_id, provider, issuer, subject, label, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            identityKey(login.issuer, login.subject),
+            userId,
+            provider,
+            login.issuer,
+            login.subject,
+            clip(label),
+            now,
+            now
+        );
+    }
+
+    func touchIdentity(oidc.Login login): void {
+        this.sql().exec(
+            "UPDATE gebweb_auth_identities SET last_used_at = ? WHERE id = ?",
+            this.now(),
+            identityKey(login.issuer, login.subject)
+        );
+    }
+
+    func identities(string userId): list<any> {
+        return this.sql().query("SELECT id, provider, label, created_at, last_used_at FROM gebweb_auth_identities WHERE user_id = ? ORDER BY created_at, id", userId).all();
+    }
+
+    func removeIdentity(string userId, string id): bool {
+        let gone = this.sql().exec(
+            "DELETE FROM gebweb_auth_identities WHERE id = ? AND user_id = ?",
+            id,
+            userId
+        );
+        return (gone["rowsAffected"] as int) == 1;
+    }
+
+    /* ----- passkeys ----- */
+
+    /** Saves a new passkey. False when it is already registered to anyone. */
+    func addPasskey(string userId, webauthn.Credential credential, string label): bool {
+        int now = this.now();
+        return this.sql().tryExec(
+            "INSERT INTO gebweb_auth_passkeys (id, user_id, label, credential, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?)",
+            passkeyKey(credential.id),
+            userId,
+            clip(label),
+            json.stringify(credential.toDict()),
+            now,
+            now
+        );
+    }
+
+    /** The row for a credential id, with `credential` restored, or null. */
+    func passkey(string credentialId): ?dict<string, any> {
+        let row = this.sql().queryOne(
+            "SELECT user_id, credential FROM gebweb_auth_passkeys WHERE id = ?",
+            passkeyKey(credentialId)
+        );
+        if (row == null) {
+            return null;
+        }
+        return {
+            "userId": row["user_id"],
+            "credential": restore(row["credential"]),
+        };
+    }
+
+    func credentials(string userId): list<webauthn.Credential> {
+        let rows = this.sql().query("SELECT credential FROM gebweb_auth_passkeys WHERE user_id = ? ORDER BY created_at, id", userId).all();
+        list<webauthn.Credential> out = [];
+        for (row in rows) {
+            out.push(restore(row["credential"]));
+        }
+        return out;
+    }
+
+    func updatePasskey(webauthn.Credential credential): void {
+        this.sql().exec(
+            "UPDATE gebweb_auth_passkeys SET credential = ?, last_used_at = ? WHERE id = ?",
+            json.stringify(credential.toDict()),
+            this.now(),
+            passkeyKey(credential.id)
+        );
+    }
+
+    func passkeys(string userId): list<any> {
+        return this.sql().query("SELECT id, label, created_at, last_used_at FROM gebweb_auth_passkeys WHERE user_id = ? ORDER BY created_at, id", userId).all();
+    }
+
+    func hasPasskey(string userId, string id): bool {
+        return this.sql().queryOne("SELECT id FROM gebweb_auth_passkeys WHERE id = ? AND user_id = ?", id, userId) != null;
+    }
+
+    func renamePasskey(string userId, string id, string label): void {
+        this.sql().exec(
+            "UPDATE gebweb_auth_passkeys SET label = ? WHERE id = ? AND user_id = ?",
+            clip(label),
+            id,
+            userId
+        );
+    }
+
+    func removePasskey(string userId, string id): bool {
+        let gone = this.sql().exec(
+            "DELETE FROM gebweb_auth_passkeys WHERE id = ? AND user_id = ?",
+            id,
+            userId
+        );
+        return (gone["rowsAffected"] as int) == 1;
+    }
+}
+
+func restore(any text): webauthn.Credential {
+    return webauthn.Credential(json.parse(text as string) as dict<string, any>);
+}

@@ -1,0 +1,160 @@
+/* Copied from geblang-auth's tests, which other packages cannot import. */
+module gebweb_auth.tests.authenticator;
+import bytes;
+import crypt;
+import json;
+import gebauth.support as support;
+
+/* Minimal CBOR writer, for building authenticator responses. */
+export func cbor(any value): bytes {
+    if (value instanceof int) {
+        int n = value as int;
+        return n >= 0 ? head(0, n) : head(1, -1 - n);
+    }
+    if (value instanceof bytes) {
+        return bytes.concat(head(2, (value as bytes).length()), value as bytes);
+    }
+    if (value instanceof string) {
+        bytes text = bytes.fromString(value as string);
+        return bytes.concat(head(3, text.length()), text);
+    }
+    if (value instanceof list) {
+        bytes out = head(4, (value as list<any>).length());
+        for (item in value as list<any>) {
+            out = bytes.concat(out, cbor(item));
+        }
+        return out;
+    }
+    bytes out = head(5, (value as dict<any, any>).length());
+    for (key, item in value as dict<any, any>) {
+        out = bytes.concat(out, cbor(key), cbor(item));
+    }
+    return out;
+}
+
+func head(int major, int n): bytes {
+    if (n < 24) {
+        return bytes.fromList([major * 32 + n]);
+    }
+    if (n < 256) {
+        return bytes.fromList([major * 32 + 24, n]);
+    }
+    return bytes.fromList([major * 32 + 25, n // 256, n % 256]);
+}
+
+export func b64(bytes raw): string {
+    return bytes.toBase64Url(raw);
+}
+
+/* A passkey device in software. Each field can be changed to break one rule at a time. */
+export class Authenticator {
+    string alg;
+    string key;
+    bytes id;
+    string rpId = "example.com";
+    string origin = "https://example.com";
+    /* User present, user verified, backup eligible, backed up. */
+    int flags = 0x1D;
+    int signCount = 0;
+    string userHandle = "";
+    dict<string, any> client = {};
+    bytes extra;
+
+    func Authenticator(string alg = "ES256") {
+        this.alg = alg;
+        this.key = alg == "ES256" ? crypt.generateEcKey() : (alg == "EdDSA" ? crypt.generateEd25519Key() : crypt.generateRsaKey(2048));
+        this.id = bytes.fromHex(crypt.sha256(this.key)).slice(0, 16);
+        this.extra = bytes.fromHex("");
+    }
+
+    func cose(): dict<any, any> {
+        let jwk = crypt.jwk(crypt.publicKey(this.key)) as dict<string, any>;
+        let at = func(string name): bytes { return bytes.fromBase64Url(jwk[name] as string); };
+        if (this.alg == "ES256") {
+            return {1: 2, 3: -7, -1: 1, -2: at("x"), -3: at("y")};
+        }
+        if (this.alg == "EdDSA") {
+            return {1: 1, 3: -8, -1: 6, -2: at("x")};
+        }
+        return {1: 3, 3: -257, -1: at("n"), -2: at("e")};
+    }
+
+    func clientData(string kind, string challenge): bytes {
+        dict<string, any> data = {
+            "type": kind,
+            "challenge": challenge,
+            "origin": this.origin,
+            "crossOrigin": false,
+        };
+        for (name, value in this.client) {
+            data[name] = value;
+        }
+        return bytes.fromString(json.stringify(data));
+    }
+
+    func authData(bool withKey): bytes {
+        bytes out = bytes.concat(
+            support.sha256(this.rpId),
+            bytes.fromList([
+                this.flags + (withKey ? 64 : 0),
+                0,
+                0,
+                this.signCount // 256,
+                this.signCount % 256,
+            ])
+        );
+        if (withKey) {
+            out = bytes.concat(
+                out,
+                bytes.fromHex("00".repeat(16)),
+                bytes.fromList([0, this.id.length()]),
+                this.id,
+                cbor(this.cose())
+            );
+        }
+        return bytes.concat(out, this.extra);
+    }
+
+    func create(dict<string, any> options, string format = "none", ?dict<any, any> statement = null): dict<string, any> {
+        this.userHandle = options["user"]["id"] as string;
+        bytes object = cbor({
+            "fmt": format,
+            "attStmt": statement ?? {},
+            "authData": this.authData(true),
+        });
+        return {
+            "id": b64(this.id),
+            "rawId": b64(this.id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": b64(
+                    this.clientData("webauthn.create", options["challenge"] as string)
+                ),
+                "attestationObject": b64(object),
+                "transports": ["internal", "hybrid"],
+            },
+        };
+    }
+
+    func get(dict<string, any> options, ?string signWith = null): dict<string, any> {
+        bytes client = this.clientData("webauthn.get", options["challenge"] as string);
+        bytes data = this.authData(false);
+        return {
+            "id": b64(this.id),
+            "rawId": b64(this.id),
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": b64(client),
+                "authenticatorData": b64(data),
+                "signature": b64(
+                    crypt.sign(
+                        this.alg,
+                        signWith ?? this.key,
+                        bytes.concat(data, support.sha256(client))
+                    )
+                ),
+                "userHandle": this.userHandle,
+            },
+        };
+    }
+}

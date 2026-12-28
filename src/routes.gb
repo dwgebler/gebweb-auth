@@ -1,0 +1,669 @@
+module gebweb_auth.routes;
+import async;
+import bytes;
+import gebauth.errors as errors;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import gebauth.providers as providers;
+import gebauth.webauthn as webauthn;
+import gebweb;
+import gebweb.authflows as authflows;
+import gebweb.errors as webErrors;
+import gebweb.forms as forms;
+import gebweb_auth.script as script;
+import http;
+import secrets;
+
+const string SOCIAL_COOKIE = "geb_auth_social";
+const string PASSKEY_COOKIE = "geb_auth_passkey";
+const int SOCIAL_SECONDS = 600;
+
+/**
+ * Someone who signed in with a provider account that no user has linked.
+ *
+ * `email` is set only when the provider vouches for it. Do not return an
+ * existing user because the address matches: whoever created that account
+ * may never have owned the address. Ask them to sign in and link instead.
+ */
+export class SocialProfile {
+    string provider;
+    ?string email;
+    /** As the provider reports it. Treat it as user input. */
+    ?string name;
+    /** The verified claims and the tokens. */
+    oidc.Login login;
+
+    func SocialProfile(string provider, ?string email, ?string name, oidc.Login login) {
+        this.provider = provider;
+        this.email = email;
+        this.name = name;
+        this.login = login;
+    }
+}
+
+/** The controllers a plugin needs: only the parts that are configured get routes. */
+export func controllers(any plugin): list<any> {
+    list<any> out = [MethodsController(plugin)];
+    if (!plugin.providerNames().isEmpty()) {
+        out.push(SocialController(plugin));
+    }
+    if (plugin.relyingParty != null) {
+        out.push(PasskeyController(plugin));
+    }
+    return out;
+}
+
+/** Whether `path` stays on this site when used as a redirect. */
+export func isLocalPath(string path): bool {
+    return path.length() < 2000 && path.matchesRegex("^/([^/\\\\\\x00-\\x20][^\\\\\\x00-\\x20]*)?$");
+}
+
+class Base extends gebweb.Controller {
+    any plugin;
+
+    func Base(any plugin) {
+        parent();
+        this.plugin = plugin;
+    }
+
+    func wantsHtml(gebweb.Request request): bool {
+        return forms.prefersHtml(request.toDict());
+    }
+
+    func refuse(int status, string code, string detail): http.Response {
+        dict<int, string> titles = {
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            409: "Conflict",
+            422: "Unprocessable Entity",
+            502: "Bad Gateway",
+        };
+        return this.problem(status, titles[status], detail, {"code": code}).withHeader(
+            "Cache-Control",
+            "no-store"
+        );
+    }
+
+    /* A failure as JSON, or for browsers as a message on the page at `path`. */
+    func fail(gebweb.Request request, string path, int status, string code, string detail): any {
+        if (!this.wantsHtml(request)) {
+            return this.refuse(status, code, detail);
+        }
+        return this.flashTo(request, path, "error", detail);
+    }
+
+    func flashTo(gebweb.Request request, string path, string category, string message): any {
+        return gebweb.flash(
+            this.plugin.app(),
+            request.toDict(),
+            this.redirect(path, 303).toDict(),
+            category,
+            message
+        );
+    }
+
+    /* Null when the user may change sign-in methods; otherwise the response to send. */
+    func gate(gebweb.Request request, ?any user): any {
+        if (user == null) {
+            return this.fail(
+                request,
+                this.plugin.loginPath,
+                401,
+                "sign_in",
+                "Sign in to continue."
+            );
+        }
+        if (!this.plugin.signedInRecently(request, user)) {
+            return this.fail(
+                request,
+                this.plugin.loginPath,
+                403,
+                "sign_in_again",
+                "Sign in again to change how you sign in."
+            );
+        }
+        return null;
+    }
+
+    func cookie(gebweb.Request request, string name, string value, int maxAge, bool crossSite): string {
+        /* Browsers accept SameSite=None only together with Secure. */
+        string site = crossSite ? "; Secure; SameSite=None" : (request.isSecure() ? "; Secure; SameSite=Lax" : "; SameSite=Lax");
+        return "${name}=${value}; Path=/auth; Max-Age=${maxAge}; HttpOnly${site}";
+    }
+
+    func withCookie(dict<string, any> response, string header): dict<string, any> {
+        return authflows.appendCookie(response, header);
+    }
+
+    /* The unfinished sign-in this browser started. It works only once, whatever happens next. */
+    func take(gebweb.Request request, string cookieName, string kind): ?dict<string, any> {
+        ?string token = request.cookie(cookieName);
+        return token == null ? null : this.plugin.store.takePending(kind, token as string);
+    }
+
+    func body(gebweb.Request request): dict<string, any> {
+        let data = request.json();
+        if (!(data instanceof dict)) {
+            throw webErrors.BadRequestError("Send a JSON object.");
+        }
+        return data as dict<string, any>;
+    }
+}
+
+/** Listing and removing sign-in methods. */
+export class MethodsController extends Base {
+    func MethodsController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/auth/methods")
+    func show(gebweb.Request request): any {
+        let user = this.plugin.currentUser(request);
+        if (user == null) {
+            return this.refuse(401, "sign_in", "Sign in to continue.");
+        }
+        string id = this.plugin.flows().users.idOf(user);
+        return http.jsonResponse({
+            "password": this.plugin.hasPassword(user),
+            "identities": [describe(row) for row in this.plugin.store.identities(id)],
+            "passkeys": [describe(row) for row in this.plugin.store.passkeys(id)],
+            "canChange": this.plugin.signedInRecently(request, user),
+        }).withHeader("Cache-Control", "no-store");
+    }
+
+    @Post("/auth/identities/{id}/remove")
+    @AuthRateLimit
+    func removeIdentity(gebweb.Request request, string id): any {
+        return this.remove(request, id, "identities");
+    }
+
+    @Post("/auth/passkeys/{id}/remove")
+    @AuthRateLimit
+    func removePasskey(gebweb.Request request, string id): any {
+        return this.remove(request, id, "passkeys");
+    }
+
+    func remove(gebweb.Request request, string id, string kind): any {
+        let user = this.plugin.currentUser(request);
+        let refusal = this.gate(request, user);
+        if (refusal != null) {
+            return refusal;
+        }
+        let store = this.plugin.store;
+        string userId = this.plugin.flows().users.idOf(user);
+        string label = "";
+        bool found = false;
+        for (row in kind == "passkeys" ? store.passkeys(userId) : store.identities(userId)) {
+            if (row["id"] == id) {
+                found = true;
+                label = row["label"] as string;
+            }
+        }
+        if (!found) {
+            return this.fail(
+                request,
+                this.plugin.accountPath,
+                404,
+                "not_found",
+                "That sign-in method does not exist."
+            );
+        }
+        if (this.plugin.methodCount(user) < 2) {
+            return this.fail(
+                request,
+                this.plugin.accountPath,
+                409,
+                "last_method",
+                "This is your only way to sign in. Add another before removing it."
+            );
+        }
+        if (kind == "passkeys") {
+            store.removePasskey(userId, id);
+        } else {
+            store.removeIdentity(userId, id);
+        }
+        this.plugin.changed(
+            user,
+            kind == "passkeys" ? "passkey_removed" : "identity_removed",
+            label
+        );
+        return this.wantsHtml(request) ? this.flashTo(request, this.plugin.accountPath, "success", "Removed.") : http.jsonResponse({"status": "removed"});
+    }
+}
+
+func describe(any row): dict<string, any> {
+    dict<string, any> out = {
+        "id": row["id"],
+        "label": row["label"],
+        "createdAt": row["created_at"],
+        "lastUsedAt": row["last_used_at"],
+    };
+    if ((row as dict<string, any>).contains("provider")) {
+        out["provider"] = row["provider"];
+    }
+    return out;
+}
+
+/** Sign-in and linking through a provider. */
+export class SocialController extends Base {
+    func SocialController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/auth/social/{provider}")
+    @AuthRateLimit
+    func start(gebweb.Request request, string provider): any {
+        string target = request.query("return_to") ?? this.plugin.homePath;
+        return this.begin(request, provider, {
+            "mode": "login",
+            "returnTo": isLocalPath(target) ? target : this.plugin.homePath,
+        });
+    }
+
+    @Post("/auth/social/{provider}/link")
+    @AuthRateLimit
+    func link(gebweb.Request request, string provider): any {
+        let user = this.plugin.currentUser(request);
+        let refusal = this.gate(request, user);
+        if (refusal != null) {
+            return refusal;
+        }
+        let flows = this.plugin.flows();
+        string id = flows.users.idOf(user);
+        return this.begin(request, provider, {
+            "mode": "link",
+            "userId": id,
+            "epoch": flows.sessionEpoch(id),
+        });
+    }
+
+    func begin(gebweb.Request request, string provider, dict<string, any> data): any {
+        string page = data["mode"] == "link" ? this.plugin.accountPath : this.plugin.loginPath;
+        ?oauth2.Authorization begun = null;
+        bool crossSite = false;
+        try {
+            let client = this.plugin.client(provider);
+            if (client == null) {
+                return this.refuse(404, "unknown_provider", "There is no such sign-in provider.");
+            }
+            begun = client.begin();
+            crossSite = (client.oauth.params["response_mode"] ?? "") == "form_post";
+        } catch (errors.AuthError e) {
+            this.report(provider, e);
+            return this.fail(
+                request,
+                page,
+                502,
+                "provider_unavailable",
+                "That sign-in service is not available. Try again later."
+            );
+        }
+        let start = begun as oauth2.Authorization;
+        data["provider"] = provider;
+        data["flow"] = start.flow.toDict();
+        string token = this.plugin.store.putPending("social", data, SOCIAL_SECONDS);
+        let reply = this.wantsHtml(request) || request.isMethod("GET") ? this.redirect(start.url, 303) : http.jsonResponse({"url": start.url});
+        return this.withCookie(
+            reply.withHeader("Cache-Control", "no-store").toDict(),
+            this.cookie(request, SOCIAL_COOKIE, token, SOCIAL_SECONDS, crossSite)
+        );
+    }
+
+    @Get("/auth/social/{provider}/callback")
+    @AuthRateLimit
+    func callback(gebweb.Request request, string provider): any {
+        dict<string, any> params = {};
+        for (name in ["code", "state", "iss", "error", "error_description"]) {
+            let values = request.queryAll(name);
+            if (!values.isEmpty()) {
+                params[name] = values.length() == 1 ? values[0] : values;
+            }
+        }
+        return this.complete(request, provider, params);
+    }
+
+    /* Apple posts from its own site, so there is no CSRF token. The flow cookie and `state` take its place. */
+    @Post("/auth/social/{provider}/callback")
+    @CsrfExempt
+    @AuthRateLimit
+    func postedCallback(gebweb.Request request, string provider, @Body dict<string, any> form): any {
+        return this.complete(request, provider, form);
+    }
+
+    func complete(gebweb.Request request, string provider, dict<string, any> params): any {
+        let pending = this.take(request, SOCIAL_COOKIE, "social");
+        if (pending == null || pending["provider"] != provider) {
+            return this.fail(
+                request,
+                this.plugin.loginPath,
+                400,
+                "flow_expired",
+                "Your sign-in has expired. Try again."
+            );
+        }
+        bool linking = pending["mode"] == "link";
+        string page = linking ? this.plugin.accountPath : this.plugin.loginPath;
+        ?oidc.Login finished = null;
+        try {
+            finished = this.plugin.client(provider).finish(
+                oauth2.Flow(pending["flow"] as dict<string, any>),
+                params
+            );
+        } catch (errors.AuthError e) {
+            if (e instanceof errors.ProviderError && (e as errors.ProviderError).providerCode == "access_denied") {
+                return this.fail(request, page, 400, "cancelled", "You cancelled the sign-in.");
+            }
+            this.report(provider, e);
+            return this.fail(request, page, 400, e.code, "The sign-in did not work. Try again.");
+        }
+        let login = finished as oidc.Login;
+        let response = linking ? this.finishLink(request, provider, pending, login) : this.finishLogin(request, provider, pending, login, params);
+        let raw = response instanceof http.Response ? (response as http.Response).toDict() : response as dict<string, any>;
+        return this.withCookie(raw, this.cookie(request, SOCIAL_COOKIE, "", 0, false));
+    }
+
+    func finishLogin(gebweb.Request request, string provider, dict<string, any> pending, oidc.Login login, dict<string, any> params): any {
+        let store = this.plugin.store;
+        let flows = this.plugin.flows();
+        ?string userId = store.userOfIdentity(login);
+        let user = userId == null ? null : flows.users.findById(userId as string);
+        if (userId == null && this.plugin.provision != null) {
+            let profile = this.profile(provider, login, params);
+            user = async.call(this.plugin.provision as callable, profile);
+            if (user != null && !store.addIdentity(flows.users.idOf(user), provider, login, labelOf(profile))) {
+                /* A second request linked it first. */
+                userId = store.userOfIdentity(login);
+                user = userId == null ? null : flows.users.findById(userId as string);
+            }
+        }
+        if (user == null) {
+            return this.fail(
+                request,
+                this.plugin.loginPath,
+                403,
+                "account_not_linked",
+                "No account is linked to that sign-in. If you have an account, sign in another way and link it."
+            );
+        }
+        store.touchIdentity(login);
+        let raw = request.toDict();
+        if (flows.hasTwoFactor(flows.users.idOf(user))) {
+            return flows.beginTwoFactor(
+                raw,
+                this.redirect("/auth/two-factor", 303).toDict(),
+                user,
+                false
+            );
+        }
+        return this.plugin.completeLogin(
+            raw,
+            this.redirect(pending["returnTo"] as string, 303).toDict(),
+            user
+        );
+    }
+
+    func finishLink(gebweb.Request request, string provider, dict<string, any> pending, oidc.Login login): any {
+        let flows = this.plugin.flows();
+        string userId = pending["userId"] as string;
+        let user = flows.users.findById(userId);
+        let current = this.plugin.currentUser(request);
+        /* Apple's cross-site POST arrives without the session cookie, so there the flow cookie alone identifies the user. */
+        bool someoneElse = current == null ? request.isMethod("GET") : flows.users.idOf(current) != userId;
+        if (user == null || someoneElse || flows.sessionEpoch(userId) != pending["epoch"]) {
+            return this.fail(request, this.plugin.loginPath, 401, "sign_in", "Sign in to continue.");
+        }
+        string label = labelOf(this.profile(provider, login, {}));
+        if (!this.plugin.store.addIdentity(userId, provider, login, label)) {
+            if (this.plugin.store.userOfIdentity(login) == userId) {
+                return this.flashTo(
+                    request,
+                    this.plugin.accountPath,
+                    "success",
+                    "That account was already linked."
+                );
+            }
+            return this.fail(
+                request,
+                this.plugin.accountPath,
+                409,
+                "already_linked",
+                "That account is linked to a different user."
+            );
+        }
+        this.plugin.changed(user, "identity_added", label);
+        return this.flashTo(request, this.plugin.accountPath, "success", "Account linked.");
+    }
+
+    func profile(string provider, oidc.Login login, dict<string, any> params): SocialProfile {
+        let name = login.claims["name"] ?? providers.appleName(params);
+        return SocialProfile(
+            provider,
+            login.verifiedEmail(),
+            name instanceof string ? name as string : null,
+            login
+        );
+    }
+
+    /** Back-channel logout: the provider says a user's session there has ended. */
+    @Post("/auth/social/{provider}/backchannel-logout")
+    @CsrfExempt
+    @AuthRateLimit
+    func backchannelLogout(gebweb.Request request, string provider, @Body dict<string, any> form): any {
+        let token = form["logout_token"] ?? null;
+        try {
+            let client = this.plugin.client(provider);
+            if (!(client instanceof oidc.Client)) {
+                return this.refuse(
+                    404,
+                    "unknown_provider",
+                    "This provider has no back-channel logout."
+                );
+            }
+            if (!(token instanceof string)) {
+                return this.refuse(400, "malformed_request", "logout_token is required.");
+            }
+            let notice = (client as oidc.Client).verifyLogoutToken(token as string);
+            if (notice.subject == null) {
+                /* Sessions are not stored by the provider's session id. */
+                return this.refuse(400, "unsupported", "The logout token must have a sub.");
+            }
+            if (this.plugin.store.firstUse("logout", provider + " " + notice.tokenId, notice.expiresAt + 300)) {
+                let flows = this.plugin.flows();
+                for (userId in this.plugin.store.usersOfSubject(provider, notice.subject as string)) {
+                    flows.revokeRememberTokens(userId);
+                    flows.invalidateSessions(userId);
+                }
+            }
+        } catch (errors.AuthError e) {
+            this.report(provider, e);
+            return this.refuse(400, e.code, "The logout token was not accepted.");
+        }
+        return http.response("", 200).withHeader("Cache-Control", "no-store");
+    }
+
+    /* AuthError codes and messages hold no secrets, so they are safe to log. */
+    func report(string provider, errors.AuthError e): void {
+        let logger = gebweb.logger(this.plugin.app());
+        if (logger != null) {
+            string code = e instanceof errors.ProviderError ? "${e.code}: ${(e as errors.ProviderError).providerCode}" : e.code;
+            logger.warn("social sign-in failed", {
+                "provider": provider,
+                "code": code,
+                "error": e.message,
+            });
+        }
+    }
+}
+
+func labelOf(SocialProfile profile): string {
+    let username = profile.login.claims["preferred_username"] ?? null;
+    return profile.email ?? (username instanceof string ? username as string : profile.name ?? "");
+}
+
+/** Passkey registration, sign-in and renaming. */
+export class PasskeyController extends Base {
+    func PasskeyController(any plugin) {
+        parent(plugin);
+    }
+
+    @Get("/auth/passkeys.js")
+    func browserScript(): http.Response {
+        return http.response(script.SCRIPT, 200).withHeader("Content-Type", "text/javascript; charset=utf-8").withHeader(
+            "Cache-Control",
+            "no-cache"
+        );
+    }
+
+    func options(gebweb.Request request, webauthn.Ceremony start, string kind, dict<string, any> data): dict<string, any> {
+        data["flow"] = start.flow.toDict();
+        int seconds = this.plugin.relyingParty.timeoutSeconds;
+        string token = this.plugin.store.putPending(kind, data, seconds);
+        return this.withCookie(
+            http.jsonResponse(start.options).withHeader("Cache-Control", "no-store").toDict(),
+            this.cookie(request, PASSKEY_COOKIE, token, seconds, false)
+        );
+    }
+
+    @Post("/auth/passkeys/options")
+    @AuthRateLimit
+    func registerOptions(gebweb.Request request): any {
+        let user = this.plugin.currentUser(request);
+        let refusal = this.gate(request, user);
+        if (refusal != null) {
+            return refusal;
+        }
+        let flows = this.plugin.flows();
+        string id = flows.users.idOf(user);
+        let existing = this.plugin.store.credentials(id);
+        /* One random handle per user, so devices replace rather than duplicate an account's passkey. */
+        string handle = existing.isEmpty() ? secrets.randomHex(32) : bytes.fromBase64Url(existing[0].userHandle).toString();
+        let start = this.plugin.relyingParty.beginRegistration(
+            handle,
+            flows.users.emailOf(user),
+            "",
+            existing
+        );
+        return this.options(request, start, "passkey_register", {"userId": id});
+    }
+
+    @Post("/auth/passkeys")
+    @AuthRateLimit
+    func register(gebweb.Request request): any {
+        let user = this.plugin.currentUser(request);
+        let refusal = this.gate(request, user);
+        if (refusal != null) {
+            return refusal;
+        }
+        let input = this.body(request);
+        string id = this.plugin.flows().users.idOf(user);
+        let pending = this.take(request, PASSKEY_COOKIE, "passkey_register");
+        if (pending == null || pending["userId"] != id) {
+            return this.refuse(400, "flow_expired", "The request has expired. Try again.");
+        }
+        ?webauthn.Credential made = null;
+        try {
+            made = this.plugin.relyingParty.finishRegistration(
+                webauthn.Flow(pending["flow"] as dict<string, any>),
+                answer(input)
+            );
+        } catch (errors.AuthError e) {
+            return this.refuse(422, e.code, "The passkey could not be added.");
+        }
+        let credential = made as webauthn.Credential;
+        string label = labelFrom(input["name"] ?? null);
+        if (!this.plugin.store.addPasskey(id, credential, label)) {
+            return this.refuse(409, "already_registered", "That passkey is already registered.");
+        }
+        this.plugin.changed(user, "passkey_added", label);
+        return http.jsonResponse({"status": "added"}, 201);
+    }
+
+    @Post("/auth/passkeys/{id}/rename")
+    @AuthRateLimit
+    func rename(gebweb.Request request, string id): any {
+        let user = this.plugin.currentUser(request);
+        if (user == null) {
+            return this.refuse(401, "sign_in", "Sign in to continue.");
+        }
+        string userId = this.plugin.flows().users.idOf(user);
+        if (!this.plugin.store.hasPasskey(userId, id)) {
+            return this.refuse(404, "not_found", "That passkey does not exist.");
+        }
+        this.plugin.store.renamePasskey(userId, id, labelFrom(this.body(request)["name"] ?? null));
+        return http.jsonResponse({"status": "renamed"});
+    }
+
+    @Post("/auth/passkeys/login/options")
+    @AuthRateLimit
+    func loginOptions(gebweb.Request request): any {
+        /* No list of credentials: that would tell anyone which accounts exist. */
+        return this.options(
+            request,
+            this.plugin.relyingParty.beginAuthentication(),
+            "passkey_login",
+            {}
+        );
+    }
+
+    @Post("/auth/passkeys/login")
+    @AuthRateLimit
+    func login(gebweb.Request request): any {
+        let input = this.body(request);
+        let pending = this.take(request, PASSKEY_COOKIE, "passkey_login");
+        if (pending == null) {
+            return this.refuse(400, "flow_expired", "The request has expired. Try again.");
+        }
+        let flows = this.plugin.flows();
+        ?webauthn.Authentication checked = null;
+        any user = null;
+        try {
+            let response = answer(input);
+            let row = this.plugin.store.passkey(webauthn.credentialId(response));
+            user = row == null ? null : flows.users.findById(row["userId"] as string);
+            if (user == null) {
+                return this.refuse(401, "unknown_passkey", "That passkey is not registered here.");
+            }
+            checked = this.plugin.relyingParty.finishAuthentication(
+                webauthn.Flow(pending["flow"] as dict<string, any>),
+                response,
+                row["credential"] as webauthn.Credential
+            );
+        } catch (errors.AuthError e) {
+            return this.refuse(401, e.code, "The passkey was not accepted.");
+        }
+        let result = checked as webauthn.Authentication;
+        this.plugin.store.updatePasskey(result.credential);
+        let raw = request.toDict();
+        /* A PIN or biometric makes the passkey two factors by itself. */
+        if (!result.userVerified && flows.hasTwoFactor(flows.users.idOf(user))) {
+            return flows.beginTwoFactor(
+                raw,
+                http.jsonResponse({"status": "two_factor_required", "redirect": "/auth/two-factor"}).toDict(),
+                user,
+                false
+            );
+        }
+        let wanted = input["returnTo"] ?? "";
+        string target = wanted instanceof string && isLocalPath(wanted as string) ? wanted as string : this.plugin.homePath;
+        return this.plugin.completeLogin(
+            raw,
+            http.jsonResponse({"status": "ok", "redirect": target}).toDict(),
+            user
+        );
+    }
+}
+
+func answer(dict<string, any> input): dict<string, any> {
+    let value = input["credential"] ?? null;
+    if (!(value instanceof dict)) {
+        throw errors.AuthError("malformed_response", "the browser's response is missing");
+    }
+    return value as dict<string, any>;
+}
+
+func labelFrom(any name): string {
+    string text = name instanceof string ? (name as string).trim() : "";
+    return text.isEmpty() ? "Passkey" : (text.length() > 100 ? text.substring(0, 100) : text);
+}

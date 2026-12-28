@@ -1,0 +1,76 @@
+import db;
+import sys;
+import gebauth.oauth2 as oauth2;
+import gebauth.oidc as oidc;
+import gebauth.webauthn as webauthn;
+import gebweb.transactions as transactions;
+import gebweb_auth.store as storage;
+import test;
+
+/* Uses SQLite, or the database named by TEST_DB_DRIVER and TEST_DB_URL. */
+class StoreTest extends test.Test {
+    @test
+    func keepsIdentitiesPasskeysAndFlows(): void {
+        let conn = db.connect(
+            sys.getenv("TEST_DB_DRIVER") ?? "sqlite",
+            sys.getenv("TEST_DB_URL") ?? ":memory:"
+        );
+        defer conn.close();
+        storage.install(conn);
+        storage.install(conn);
+        for (table in ["identities", "passkeys", "pending"]) {
+            conn.exec("DELETE FROM gebweb_auth_" + table);
+        }
+        let clock = {"now": 1800000000};
+        let store = storage.Store(
+            func(): any { return transactions.StoreConnection(conn); },
+            func(): int { return clock["now"]; }
+        );
+
+        let login = oidc.Login(
+            "https://id.example",
+            "user-1",
+            {},
+            oauth2.TokenSet({"access_token": "a", "token_type": "Bearer"}, 0)
+        );
+        this.assertTrue(store.addIdentity("1", "example", login, "Zoë 🔑".repeat(100)));
+        this.assertFalse(store.addIdentity("2", "example", login, "x"));
+        this.assertEquals("1", store.userOfIdentity(login));
+        this.assertEquals(["1"], store.usersOfSubject("example", "user-1"));
+        store.touchIdentity(login);
+        string id = store.identities("1")[0]["id"] as string;
+        this.assertFalse(store.removeIdentity("2", id));
+        this.assertTrue(store.removeIdentity("1", id));
+
+        /* The longest credential id WebAuthn allows is 1023 bytes. */
+        let credential = webauthn.Credential({
+            "id": "A".repeat(1364),
+            "publicKey": "cHVi",
+            "userHandle": "dQ",
+        });
+        this.assertTrue(store.addPasskey("1", credential, "Laptop"));
+        this.assertFalse(store.addPasskey("2", credential, "x"));
+        credential.signCount = 7;
+        store.updatePasskey(credential);
+        this.assertEquals(
+            7,
+            (store.passkey(credential.id) as dict<string, any>)["credential"].signCount
+        );
+        this.assertEquals(1, store.credentials("1").length());
+        string key = store.passkeys("1")[0]["id"] as string;
+        store.renamePasskey("1", key, "Phone");
+        this.assertEquals("Phone", store.passkeys("1")[0]["label"]);
+        this.assertFalse(store.removePasskey("2", key));
+        this.assertTrue(store.removePasskey("1", key));
+
+        string token = store.putPending("social", {"a": 1}, 60);
+        this.assertNull(store.takePending("passkey_login", token));
+        this.assertEquals({"a": 1}, store.takePending("social", token));
+        this.assertNull(store.takePending("social", token));
+        this.assertTrue(store.firstUse("logout", "j1", clock["now"] + 60));
+        this.assertFalse(store.firstUse("logout", "j1", clock["now"] + 60));
+        string late = store.putPending("social", {}, 60);
+        clock["now"] = clock["now"] + 60;
+        this.assertNull(store.takePending("social", late));
+    }
+}
