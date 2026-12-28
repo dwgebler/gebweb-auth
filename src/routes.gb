@@ -19,6 +19,8 @@ import url;
 
 const string SOCIAL_COOKIE = "geb_auth_social";
 const string PASSKEY_COOKIE = "geb_auth_passkey";
+/* Tells browsers to accept the cookie only from this exact host, over HTTPS. */
+const string HOST_PREFIX = "__Host-";
 const int SOCIAL_SECONDS = 600;
 const int POSTED_SECONDS = 60;
 const string EXPIRED = "Your sign-in has expired. Try again.";
@@ -145,19 +147,30 @@ class Base extends gebweb.Controller {
     }
 
     func cookie(gebweb.Request request, string name, string value, int maxAge, bool crossSite): string {
-        /* Browsers accept SameSite=None only together with Secure. */
-        string site = crossSite ? "; Secure; SameSite=None" : (request.isSecure() ? "; Secure; SameSite=Lax" : "; SameSite=Lax");
-        return "${name}=${value}; Path=/auth; Max-Age=${maxAge}; HttpOnly${site}";
+        /* Browsers accept SameSite=None, and the __Host- prefix, only together with Secure. */
+        bool secure = crossSite || request.isSecure();
+        string site = crossSite ? "None" : "Lax";
+        return "${secure ? HOST_PREFIX + name : name}=${value}; Path=/; Max-Age=${maxAge}; HttpOnly${secure ? "; Secure" : ""}; SameSite=${site}";
     }
 
     func withCookie(dict<string, any> response, string header): dict<string, any> {
         return authflows.appendCookie(response, header);
     }
 
-    /* The unfinished sign-in this browser started. It works only once, whatever happens next. */
+    /*
+     * The unfinished sign-in this browser started. It works only once, whatever
+     * happens next. Over HTTPS only the prefixed cookie counts, since a
+     * subdomain or an unencrypted page can plant one without the prefix.
+     */
     func take(gebweb.Request request, string cookieName, string kind): ?dict<string, any> {
-        ?string token = request.cookie(cookieName);
-        return token == null ? null : this.plugin.store.takePending(kind, token as string);
+        for (name in request.isSecure() ? [HOST_PREFIX + cookieName] : [HOST_PREFIX + cookieName, cookieName]) {
+            ?string token = request.cookie(name);
+            let found = token == null ? null : this.plugin.store.takePending(kind, token as string);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
     }
 
     func body(gebweb.Request request): dict<string, any> {
@@ -558,11 +571,20 @@ export class SocialController extends Base {
         any user = null;
         if (userId == null && this.plugin.provision != null) {
             let profile = this.profile(provider, login, params);
-            user = async.call(this.plugin.provision as callable, profile);
-            if (user == null || !store.addIdentity(flows.users.idOf(user), provider, login, labelOf(profile))) {
+            if (store.claimIdentity(provider, login, labelOf(profile))) {
+                user = this.createUser(profile);
+            } else {
                 /* Another request may have created the account first. */
-                user = null;
                 userId = store.userOfIdentity(login.issuer, login.subject);
+                if (userId == null) {
+                    return this.fail(
+                        request,
+                        this.plugin.loginPath,
+                        409,
+                        "try_again",
+                        "Your account is still being set up. Try again in a minute."
+                    );
+                }
             }
         }
         if (user == null && userId != null) {
@@ -592,6 +614,28 @@ export class SocialController extends Base {
             this.redirect(pending["returnTo"] as string, 303).toDict(),
             user
         );
+    }
+
+    /* The identity must be claimed. Without a user the claim is given up. */
+    func createUser(SocialProfile profile): any {
+        let store = this.plugin.store;
+        any user = null;
+        try {
+            user = async.call(this.plugin.provision as callable, profile);
+        } catch (Error e) {
+            try {
+                store.releaseClaim(profile.login);
+            } catch (Error ignored) {
+                /* The claim expires by itself, and the first error says more. */
+            }
+            throw e;
+        }
+        if (user == null) {
+            store.releaseClaim(profile.login);
+        } else {
+            store.completeClaim(profile.login, this.plugin.flows().users.idOf(user));
+        }
+        return user;
     }
 
     func finishLink(gebweb.Request request, string provider, dict<string, any> pending, oidc.Login login): any {

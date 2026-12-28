@@ -244,7 +244,11 @@ class SocialTest extends test.Test {
             h.idp.claims = {"email": "new@example.test", "email_verified": true};
             let b = h.browser();
             let params = h.depart(b);
-            this.assertTrue(b.attributes["geb_auth_social"].contains("; Secure; SameSite=None"));
+            this.assertTrue(
+                b.attributes["__Host-geb_auth_social"].contains(
+                    "; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=None"
+                )
+            );
             let done = h.arrivePosted(
                 b,
                 params,
@@ -574,6 +578,78 @@ class SocialTest extends test.Test {
             }
             this.assertTrue(h.plugin.methodCount(user) > 0);
         }
+    }
+
+    @test
+    func aFailedProvisionLeavesNothingBehind(): void {
+        let h = harness.Harness({"provision": func(any profile): any {
+            throw RuntimeError("no");
+        }});
+        this.assertThrowsOf(func(): any { return h.social(h.browser()); }, "RuntimeError", "no");
+        this.assertEquals(
+            0,
+            h.conn.queryOne("SELECT COUNT(*) AS n FROM gebweb_auth_identities")["n"]
+        );
+        let refused = harness.Harness({"provision": func(any profile): any { return null; }});
+        this.assertEquals("403 account_not_linked", this.code(refused.social(refused.browser())));
+        this.assertEquals(
+            0,
+            refused.conn.queryOne("SELECT COUNT(*) AS n FROM gebweb_auth_identities")["n"]
+        );
+    }
+
+    @test
+    func noAccountIsCreatedThatCannotBeLinked(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        h.conn.exec(
+            "CREATE TRIGGER down BEFORE INSERT ON gebweb_auth_identities BEGIN SELECT RAISE(ABORT, 'down'); END"
+        );
+        this.assertThrowsOf(
+            func(): any { return h.social(h.browser()); },
+            "RuntimeError",
+            "could not write"
+        );
+        this.assertEquals(0, h.profiles.length());
+        h.conn.exec("DROP TRIGGER down");
+
+        /* Another sign-in is creating the account right now. */
+        let login = oidc.Login(
+            h.idp.issuer,
+            h.idp.idClaims()["sub"] as string,
+            {},
+            oauth2.TokenSet({"access_token": "a"}, 0)
+        );
+        this.assertTrue(h.plugin.store.claimIdentity("example", login, ""));
+        this.assertNull(h.plugin.store.userOfIdentity(login.issuer, login.subject));
+        this.assertEquals("409 try_again", this.code(h.social(h.browser())));
+        this.assertEquals(0, h.profiles.length());
+        /* It never finished. */
+        h.idp.now += 60;
+        this.assertEquals("/home", h.social(h.browser()).headers["Location"]);
+        this.assertEquals(1, h.profiles.length());
+    }
+
+    @test
+    func cookiesAreBoundToTheHostOverHttps(): void {
+        let h = harness.Harness();
+        h.idp.claims = {"email": "ada@example.test", "email_verified": true};
+        let b = h.browser();
+        h.depart(b);
+        this.assertTrue(b.cookies.contains("geb_auth_social"));
+        let secure = h.browser();
+        secure.client = gebweb.TestClient(h.app, {"baseUrl": "https://example.com"});
+        let params = h.depart(secure);
+        this.assertTrue(
+            secure.attributes["__Host-geb_auth_social"].contains(
+                "; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
+            )
+        );
+        /* A subdomain can plant a cookie, but not one with the prefix. */
+        secure.cookies["geb_auth_social"] = secure.cookies["__Host-geb_auth_social"];
+        secure.cookies.remove("__Host-geb_auth_social");
+        this.assertEquals("400 flow_expired", this.code(h.arrive(secure, params)));
+        this.assertEquals("/home", h.arrive(secure, h.depart(secure)).headers["Location"]);
     }
 
     @test

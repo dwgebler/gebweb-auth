@@ -1,3 +1,5 @@
+import async;
+import datetime;
 import db;
 import sys;
 import gebauth.oauth2 as oauth2;
@@ -91,5 +93,63 @@ class StoreTest extends test.Test {
         string late = store.putPending("social", {}, 60);
         clock["now"] = clock["now"] + 60;
         this.assertNull(store.takePending("social", late));
+    }
+
+    /* Two transactions that cannot see each other's changes must not remove both methods. */
+    @test
+    func removalsInTransactionsWaitForEachOther(): void {
+        string driver = sys.getenv("TEST_DB_DRIVER") ?? "sqlite";
+        if (driver == "sqlite") {
+            /* One writer at a time, so there is nothing to wait for. */
+            return;
+        }
+        let conn = db.connect(driver, sys.getenv("TEST_DB_URL") as string);
+        defer conn.close();
+        storage.install(conn);
+        conn.exec("DELETE FROM gebweb_auth_identities");
+        conn.exec("DELETE FROM gebweb_auth_passkeys");
+        let config = transactions.TransactionConfig(conn, {});
+        let store = storage.Store(
+            func(): any {
+                return transactions.StoreConnection(conn, func(): any { return config.context; });
+            },
+            func(): int { return 1800000000; }
+        );
+        let login = oidc.Login(
+            "https://id.example",
+            "user-1",
+            {},
+            oauth2.TokenSet({"access_token": "a"}, 0)
+        );
+        store.addIdentity("1", "example", login, "");
+        store.addPasskey(
+            "1",
+            webauthn.Credential({"id": "AAAA", "publicKey": "cHVi", "userHandle": "dQ"}),
+            ""
+        );
+        let remove = func(string table, string id): any {
+            list<any> result = [];
+            transactions.runWork(config, func(): void {
+                /* A read first, which is when MySQL fixes what a transaction can see. */
+                store.identities("1");
+                datetime.sleep(100);
+                result.push(store.removeMethod(table, "1", id, func(): bool {
+                    datetime.sleep(200);
+                    return store.identities("1", true).length() + store.passkeys("1", true).length() > 0;
+                }));
+                /* Both have counted before either commits. */
+                datetime.sleep(300);
+            });
+            return result[0];
+        };
+        string identity = store.identities("1")[0]["id"] as string;
+        string passkey = store.passkeys("1")[0]["id"] as string;
+        let first = async.run(func(): any { return remove("gebweb_auth_identities", identity); });
+        let second = async.run(func(): any { return remove("gebweb_auth_passkeys", passkey); });
+        this.assertEquals(
+            ["refused", "removed"],
+            [async.await(first) as string, async.await(second) as string].sorted()
+        );
+        this.assertEquals(1, store.identities("1").length() + store.passkeys("1").length());
     }
 }

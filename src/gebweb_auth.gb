@@ -265,14 +265,14 @@ export class AuthPlugin extends gebweb.Plugin {
         );
     }
 
-    /** The user's working ways to sign in, counting a password as one. Providers no longer configured do not count. */
+    /** Before a removal: the user's working ways to sign in, counting a password as one. Providers no longer configured do not count. */
     func methodCount(any user): int {
         string id = this.flows().users.idOf(user);
         int count = this.hasPassword(user) ? 1 : 0;
-        for (row in this.store.identities(id)) {
+        for (row in this.store.identities(id, true)) {
             count += this._providers.contains(row["provider"] as string) ? 1 : 0;
         }
-        return this.relyingParty == null ? count : count + this.store.passkeys(id).length();
+        return this.relyingParty == null ? count : count + this.store.passkeys(id, true).length();
     }
 
     /** Deletes a user's passkeys and provider links. Call it when you delete the user. */
