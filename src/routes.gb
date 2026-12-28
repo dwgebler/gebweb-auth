@@ -48,9 +48,9 @@ export class SocialProfile {
     }
 }
 
-/** The optional controllers: only the parts that are configured get routes. */
+/** The controllers a plugin needs: only the parts that are configured get routes. */
 export func controllers(any plugin): list<any> {
-    list<any> out = [];
+    list<any> out = [MethodsController(plugin)];
     if (!plugin.providerNames().isEmpty()) {
         out.push(SocialController(plugin));
     }
@@ -340,7 +340,7 @@ export class MethodsController extends Base {
             }
         }
         let reply = this.wantsHtml(request) ? this.redirect(this.plugin.accountPath, 303) : http.jsonResponse({"status": "ok"});
-        return this.plugin.completeLogin(request.toDict(), reply.toDict(), user);
+        return this.plugin.confirmed(request, reply.toDict(), user);
     }
 
     func confirmRefused(gebweb.Request request, any user, int status, string code, string detail, int retryAfter = 0): any {

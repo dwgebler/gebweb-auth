@@ -26,9 +26,7 @@ try {
   await page.click("form button");
   await page.waitForURL(`${site}/account`);
 
-  // The first change asks for the password again.
-  await page.click("#add");
-  await page.waitForURL(`${site}/auth/confirm`);
+  await page.goto(`${site}/auth/confirm`);
   await page.fill("[name=password]", "correct horse");
   await page.click("form button");
   await page.waitForURL(`${site}/account`);

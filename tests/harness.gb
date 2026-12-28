@@ -126,9 +126,7 @@ export class Browser {
     }
 
     func password(string email = "ada@example.test"): any {
-        let reply = this.post("/auth/login", {"email": email, "password": "correct horse"});
-        this.confirm();
-        return reply;
+        return this.post("/auth/login", {"email": email, "password": "correct horse"});
     }
 
     func confirm(dict<string, any> body = {"password": "correct horse"}): any {

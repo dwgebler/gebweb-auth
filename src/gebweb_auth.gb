@@ -11,6 +11,7 @@ import gebweb.authentication as authentication;
 import gebweb.forms as forms;
 import gebweb_auth.routes as routes;
 import gebweb_auth.store as storage;
+import http;
 
 const list<string> OPTIONS = [
     "providers",
@@ -23,8 +24,10 @@ const list<string> OPTIONS = [
     "recentSeconds",
 ];
 
-/* Session key: when the user last proved who they are, through this package. */
+/* Session key: when the user last proved who they are. A remember-me cookie never sets it. */
 const string SIGNED_IN_AT = "gebwebAuthSignedInAt";
+/* Request key: this request completed a sign-in. */
+const string SIGNED_IN = "_gebwebAuthSignedIn";
 
 /** Creates this package's tables when they are missing. Safe to call at every start. */
 export func migrate(db.Connection conn): void {
@@ -61,8 +64,8 @@ export type SocialProfile = routes.SocialProfile;
  *   called after a sign-in method is added or removed. Email the user here.
  * - `homePath`, `loginPath`, `accountPath`: where browsers go after signing
  *   in, after a failure, and after linking. Default "/", "/auth/login", "/".
- * - `recentSeconds`: how long after confirming who they are a user may
- *   change sign-in methods. Default 900.
+ * - `recentSeconds`: how long after signing in or confirming who they are
+ *   a user may change sign-in methods. Default 900.
  */
 export class AuthPlugin extends gebweb.Plugin {
     dict<string, any> _providers;
@@ -134,16 +137,15 @@ export class AuthPlugin extends gebweb.Plugin {
             "authProviders",
             func(any request): any { return self.providerNames(); }
         );
-        /*
-         * Controllers are built at startup, so the tables are created there. The
-         * "app.start" event would be the natural place, but gebweb.TestClient
-         * does not emit it, and an app's own tests would find no tables.
-         */
-        gebweb.register(application, routes.MethodsController, func(): any {
+        gebweb.on(application, "app.start", func(gebweb.Event event): void {
             self.createTables();
-            return routes.MethodsController(self);
         });
-        gebweb.addControllers(application, [routes.MethodsController]);
+        gebweb.on(application, "auth.login", func(gebweb.Event event): void {
+            self._signedIn(event);
+        });
+        gebweb.after(application, func(gebweb.Request request, http.Response response): any {
+            return self._finish(request, response);
+        });
         gebweb.addControllers(application, routes.controllers(this));
     }
 
@@ -203,22 +205,10 @@ export class AuthPlugin extends gebweb.Plugin {
      * to change how its owner signs in.
      */
     func currentUser(gebweb.Request request): ?any {
-        /* Through the app, which decides once per request: a remember-me token can only be spent once. */
-        if (gebweb.authenticate(this.app(), request).status == "rejected") {
-            return null;
-        }
-        let flows = this.flows();
-        let owner = flows.userFromSession(
-            authentication.loadSession(flows.requireSessionStore(), request.toDict())
-        );
-        if (owner != null) {
-            return owner;
-        }
-        let remembered = request["_authFlowsRemembered"] ?? null;
-        return remembered == null ? null : (remembered as dict<string, any>)["user"];
+        return this.flows().authenticate(request).user;
     }
 
-    /** Whether this user used a passkey, a provider or `/auth/confirm` within `recentSeconds`. */
+    /** Whether this user signed in or used `/auth/confirm` within `recentSeconds`. */
     func signedInRecently(gebweb.Request request, any user): bool {
         let flows = this.flows();
         let data = authentication.loadSession(flows.requireSessionStore(), request.toDict());
@@ -227,34 +217,40 @@ export class AuthPlugin extends gebweb.Plugin {
         return owner != null && flows.users.idOf(owner) == flows.users.idOf(user) && at instanceof int && flows.now() - (at as int) < this.recentSeconds;
     }
 
-    /** Signs a user in and records it as recent. Use it in your own sign-in routes. */
+    /** Signs in a user your own route has fully checked, including two-factor. */
     func completeLogin(dict<string, any> request, dict<string, any> response, any user, bool remember = false): dict<string, any> {
+        return this.flows().completeLogin(request, response, user, remember);
+    }
+
+    /** Records that the signed-in user proved again who they are. The session id changes; a remember-me cookie stays valid. */
+    func confirmed(gebweb.Request request, dict<string, any> response, any user): dict<string, any> {
         let flows = this.flows();
-        bool keep = remember;
-        if (request.contains("_authFlowsRemembered")) {
-            /*
-             * Gebweb would end this request by starting a session for the user
-             * its remember-me cookie named, replacing the one started here. So
-             * that token is spent, and the same user gets a new one.
-             */
-            let earlier = request["_authFlowsRemembered"] as dict<string, any>;
-            request.remove("_authFlowsRemembered");
-            flows.revokeRememberToken(earlier["token"] as string);
-            keep = keep || flows.users.idOf(earlier["user"]) == flows.users.idOf(user);
-            if (!keep) {
-                request["_authFlowsForget"] = true;
-            }
+        let raw = request.toDict();
+        let data = authentication.loadSession(flows.requireSessionStore(), raw);
+        if (flows.userFromSession(data) == null) {
+            /* Known only by a remember-me cookie, which gets replaced. */
+            return this._stamp(raw, flows.renewSession(raw, response, user, true));
         }
-        return this._stamp(request, flows.completeLogin(request, response, user, keep));
+        return this._stamp(
+            raw,
+            flows.startSession(raw, response, flows.sessionData(flows.users.idOf(user)), true)
+        );
+    }
+
+    /* Gebweb emits auth.login once a sign-in is complete, second factor included. The session is written later, in _finish. */
+    func _signedIn(gebweb.Event event): void {
+        if (event.payload["provider"] == null) {
+            (event.payload["request"] as gebweb.Request)[SIGNED_IN] = true;
+        }
+    }
+
+    func _finish(gebweb.Request request, http.Response response): any {
+        return request.contains(SIGNED_IN) ? this._stamp(request.toDict(), response.toDict()) : response;
     }
 
     func _stamp(dict<string, any> request, dict<string, any> response): dict<string, any> {
         let session = this.flows().requireSessionStore();
         let data = forms.sessionDataForResponse(session, response, request);
-        if (!data.contains("userId")) {
-            /* Waiting for the second factor. */
-            return response;
-        }
         data[SIGNED_IN_AT] = this.flows().now();
         return forms.saveSession(
             session,

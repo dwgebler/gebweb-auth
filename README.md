@@ -3,7 +3,7 @@
 Social sign-in and passkeys for [Gebweb](https://github.com/dwgebler/gebweb) apps. It adds to
 `gebweb.authFlows`, which keeps handling passwords, two-factor codes, sessions and lockout.
 
-**Status:** in development, not yet released. Needs Geblang 1.55 and Gebweb 1.19.1 or later.
+**Status:** in development, not yet released. Needs Geblang 1.55.1 and Gebweb 1.19.2 or later.
 
 ## Install
 
@@ -61,7 +61,7 @@ gebweb.plugin(app, gebweb_auth.AuthPlugin({
 | `homePath` | `/` | Where to go after signing in |
 | `loginPath` | `/auth/login` | Where to go after a failure |
 | `accountPath` | `/` | Where to go after linking or removing a method |
-| `recentSeconds` | `900` | How long after confirming who they are a user may change sign-in methods |
+| `recentSeconds` | `900` | How long after signing in or confirming a user may change sign-in methods |
 
 **Never return an existing user from `provision` because the email matches.** Whoever created that
 account may not own the address. Refuse, and let the person sign in and link the provider instead.
@@ -94,8 +94,8 @@ same provider, and a database that reuses ids could hand their sign-in methods t
 Browsers get redirects with [flash messages](https://github.com/dwgebler/gebweb); other clients get
 JSON, with a stable `code` on failures. Two codes need handling when a user changes sign-in methods:
 
-- `confirm_first`: send them to `/auth/confirm`. A password sign-in alone is not enough. Signing in with
-  a passkey or provider counts as confirming.
+- `confirm_first`: their last sign-in is too old, or a remember-me cookie signed them in. Send them to
+  `/auth/confirm`.
 - `verify_email`: they must verify their address first. This stops someone registering another person's
   address and keeping a passkey on the account after its owner recovers it.
 
@@ -127,7 +127,7 @@ adds one for the signed-in user. Without the `nonce`, Gebweb's security policy b
 - **Unfinished sign-ins** are kept in the database for a few minutes, tied to the browser by a cookie,
   and work once.
 - **Your own sign-in routes** can call `plugin.completeLogin(request, response, user)` once they have
-  fully checked who the user is, including two-factor. That counts as confirming.
+  fully checked who the user is, including two-factor. That counts as a recent sign-in.
 - **Request-wide transactions** (`{"all": true}`) also cover provider callbacks, which wait for the provider
   and hold a database connection meanwhile. Limit them to the methods that write, for example
   `{"all": true, "methods": ["POST", "PUT", "PATCH", "DELETE"]}`: providers return with a `GET`.
