@@ -3,7 +3,7 @@
 Social sign-in and passkeys for [Gebweb](https://github.com/dwgebler/gebweb) apps. It adds to
 `gebweb.authFlows`, which keeps handling passwords, two-factor codes, sessions and lockout.
 
-**Status:** in development, not yet released. Needs Geblang 1.55.1 and Gebweb 1.19.2 or later.
+**Status:** in development, not yet released. Needs Geblang 1.55.2 and Gebweb 1.19.3 or later.
 
 ## Install
 
@@ -128,9 +128,9 @@ adds one for the signed-in user. Without the `nonce`, Gebweb's security policy b
   and work once.
 - **Your own sign-in routes** can call `plugin.completeLogin(request, response, user)` once they have
   fully checked who the user is, including two-factor. That counts as a recent sign-in.
-- **Request-wide transactions** (`{"all": true}`) also cover provider callbacks, which wait for the provider
-  and hold a database connection meanwhile. Limit them to the methods that write, for example
-  `{"all": true, "methods": ["POST", "PUT", "PATCH", "DELETE"]}`: providers return with a `GET`.
+- **Request-wide transactions** (`{"all": true}`) leave out the provider routes, so that waiting for a provider
+  does not hold a database connection. If your `provision` function writes several rows, open a transaction
+  there. The same goes for `onMethodChange` when a provider is linked.
 - **Password resets** leave passkeys and linked providers in place. Show users their methods afterwards.
 - **Tables:** `gebweb_auth_identities`, `gebweb_auth_passkeys` and `gebweb_auth_pending` are created at
   startup. `gebweb_auth.migrate(connection)` creates them from a migration script instead.

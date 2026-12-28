@@ -9,6 +9,7 @@ import gebweb;
 import gebweb.authentication as authentication;
 import gebweb.transactions as transactions;
 import gebweb_auth.store as storage;
+import gebweb_auth.tests.authenticator as device;
 import test;
 import time;
 import web.session as session;
@@ -545,6 +546,34 @@ class SocialTest extends test.Test {
         this.assertEquals("/account", done.headers["Location"]);
         this.assertEquals("/home", h.social(h.browser()).headers["Location"]);
         this.assertEquals(200, b.get("/auth/methods").status);
+    }
+
+    @test
+    func onlyProviderRoutesRunOutsideRequestTransactions(): void {
+        ?harness.Harness site = null;
+        dict<string, bool> seen = {};
+        let note = func(string step): void {
+            seen[step] = gebweb.database((site as harness.Harness).app).inTransaction();
+        };
+        dict<string, any> options = {
+            "provision": func(any profile): any {
+                note("sign-in");
+                return (site as harness.Harness).addAccount("new@example.test", "");
+            },
+            "onMethodChange": func(any user, string change, string label): void {
+                note(change);
+            },
+        };
+        let h = harness.Harness(options, false, null, {}, {}, true);
+        site = h;
+        this.assertEquals("/home", h.social(h.browser()).headers["Location"]);
+        h.addAccount("ada@example.test");
+        h.idp.claims = {"sub": "another"};
+        let b = h.browser();
+        b.password();
+        h.arrive(b, h.depart(b, "/auth/social/example/link", "POST"));
+        h.enrol(b, device.Authenticator());
+        this.assertEquals({"sign-in": false, "identity_added": false, "passkey_added": true}, seen);
     }
 
     @test

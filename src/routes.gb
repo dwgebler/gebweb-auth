@@ -413,7 +413,11 @@ func describe(any row): dict<string, any> {
     return out;
 }
 
-/** Sign-in and linking through a provider. */
+/**
+ * Sign-in and linking through a provider. These routes wait for the
+ * provider's servers, so they must not hold a database connection meanwhile.
+ */
+@NoTransaction
 export class SocialController extends Base {
     func SocialController(any plugin) {
         parent(plugin);
