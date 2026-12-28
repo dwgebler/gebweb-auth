@@ -1,5 +1,6 @@
 import crypt;
 import db;
+import gebauth.oidc as oidc;
 import gebauth.providers as providers;
 import gebauth.webauthn as webauthn;
 import gebweb;
@@ -138,6 +139,19 @@ for (name, make in {"google": providers.google, "github": providers.github}) {
     }
 }
 
+/* Any OpenID Connect provider, such as Keycloak. */
+?string issuer = sys.getenv("OIDC_ISSUER");
+if (issuer != null) {
+    social["sso"] = func(): any {
+        return oidc.discover(issuer, {
+            "clientId": sys.getenv("OIDC_CLIENT_ID") ?? "",
+            "clientSecret": sys.getenv("OIDC_CLIENT_SECRET") ?? "",
+            "redirectUri": "${site}/auth/social/sso/callback",
+            "params": {"response_mode": sys.getenv("OIDC_RESPONSE_MODE") ?? "query"},
+        });
+    };
+}
+
 gebweb.plugin(
     app,
     gebweb_auth.AuthPlugin({
@@ -154,4 +168,4 @@ gebweb.plugin(
         "accountPath": "/account",
     })
 );
-gebweb.serve(app, "127.0.0.1:${port}");
+gebweb.serve(app, "${sys.getenv("LISTEN") ?? "127.0.0.1"}:${port}");
